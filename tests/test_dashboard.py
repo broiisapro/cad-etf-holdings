@@ -29,6 +29,7 @@ from tests._dashboard_helpers import (
     build_synthetic_db,
     install_fake_analytics,
     make_empty_db,
+    make_flowcheck_db,
     make_metrics_db,
     make_quality_db,
     overlap_matrix,
@@ -50,6 +51,11 @@ def quality_db(tmp_path_factory: pytest.TempPathFactory) -> Path:
 @pytest.fixture(scope="module")
 def metrics_db(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return make_metrics_db(tmp_path_factory.mktemp("metrics") / "etfh.duckdb")
+
+
+@pytest.fixture(scope="module")
+def flowcheck_db(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return make_flowcheck_db(tmp_path_factory.mktemp("flowcheck") / "etfh.duckdb")
 
 
 def _run_app(monkeypatch, db_path: Path) -> AppTest:
@@ -466,7 +472,7 @@ def test_heatmap_warns_when_unmatched_weight_is_high(monkeypatch, quality_db: Pa
     assert any(
         "Overlap is understated: HIGH has 60.00%" in warning.value for warning in app.warning
     )
-    assert len(app.get("vega_lite_chart")) == 3
+    assert len(app.get("vega_lite_chart")) == 6
 
 
 def test_open_database_honours_thread_limit(tmp_path: Path, monkeypatch) -> None:
@@ -583,7 +589,8 @@ def test_metrics_panel_shows_figures_flows_and_method(monkeypatch, metrics_db: P
     estimates = flows[0]["Estimated flow"].to_list()
     assert math.isnan(estimates[0])
     assert estimates[1] == pytest.approx(1_275_000.0)
-    assert len(app.get("vega_lite_chart")) == 4
+    assert any("No flow-check warnings." in caption for caption in captions)
+    assert len(app.get("vega_lite_chart")) == 6
 
 
 def test_metrics_panel_explains_a_single_metrics_date(monkeypatch, metrics_db: Path) -> None:
@@ -655,3 +662,41 @@ def test_metrics_panel_apptest_lists_every_metrics_fund(monkeypatch, metrics_db:
 
     assert not app.exception
     assert app.selectbox(key="fund").options == METRICS_DB_FUNDS
+
+
+@pytest.fixture
+def flowcheck_con(flowcheck_db: Path) -> Iterator[duckdb.DuckDBPyConnection]:
+    con = duckdb.connect(str(flowcheck_db), read_only=True)
+    try:
+        yield con
+    finally:
+        con.close()
+
+
+def test_fund_metrics_view_reports_flow_check_warnings(flowcheck_con) -> None:
+    view = quality.fund_metrics(flowcheck_con, "WARN", METRICS_DB_AS_OF)
+
+    checks = [finding.check for finding in view.flow_checks]
+    assert checks == ["aum_identity", "flow_residual", "nav_jump"]
+    assert all(finding.severity == "warning" for finding in view.flow_checks)
+    assert all(finding.source_id == "flow_metrics" for finding in view.flow_checks)
+    assert all(finding.as_of_date == METRICS_DB_AS_OF for finding in view.flow_checks)
+
+
+def test_fund_metrics_view_has_no_flow_checks_without_metrics(metrics_con) -> None:
+    assert quality.fund_metrics(metrics_con, "HOLD", METRICS_DB_AS_OF).flow_checks == ()
+
+
+def test_metrics_panel_shows_flow_check_warnings(monkeypatch, flowcheck_db: Path) -> None:
+    app = _run_quality_app(monkeypatch, flowcheck_db, asof=METRICS_DB_AS_OF)
+    app.selectbox(key="fund").select("WARN").run()
+
+    assert not app.exception
+    warnings = [warning.value for warning in app.warning]
+    assert any(
+        "Flow check aum_identity as of 2026-10-22 (flow_metrics): " in warning
+        for warning in warnings
+    )
+    assert any("Flow check nav_jump as of 2026-10-22" in warning for warning in warnings)
+    captions = [caption.value for caption in app.caption]
+    assert any("Flow checks: 3 warning(s)." in caption for caption in captions)
