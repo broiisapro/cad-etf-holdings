@@ -851,6 +851,13 @@ def event_study(
     min_weight: Annotated[
         float, typer.Option("--min-weight", help="minimum weight for an add/increase")
     ] = 0.01,
+    include_quarterly: Annotated[
+        bool,
+        typer.Option(
+            "--include-quarterly",
+            help="also measure additions from quarterly disclosures (partial lists)",
+        ),
+    ] = False,
     window: Annotated[
         str, typer.Option("--window", help="event window as low,high (e.g. -5,5)")
     ] = "-5,5",
@@ -885,7 +892,11 @@ def event_study(
     the numbers it prints are simulated. ``--source tiingo`` resolves a row by
     its US venue first and then, offline, through the build's cached OpenFIGI
     mappings (D90a), which is how ISIN-only holdings reach a US ticker; the
-    command prints how many events each path resolved.
+    command prints how many events each path resolved. ``--include-quarterly``
+    adds events from consecutive quarterly disclosure lists (dated by the
+    disclosure's known date; the trade happened somewhere in the quarter) and
+    the printed summary and ``summary.json`` report daily and quarterly events
+    separately under ``by_source_kind`` - they are never pooled.
     """
     if not 0.0 < min_weight <= 1.0:
         typer.echo("error: --min-weight must be a fraction in (0, 1]", err=True)
@@ -893,7 +904,9 @@ def event_study(
     low, high = _parse_window(window, "--window")
     connection = _connect(db)
     try:
-        events = large_additions(connection, min_weight=min_weight)
+        events = large_additions(
+            connection, min_weight=min_weight, include_quarterly=include_quarterly
+        )
     except duckdb.Error as error:
         typer.echo(f"error: cannot read events from {db}: {error}", err=True)
         raise typer.Exit(code=1) from None
@@ -1404,39 +1417,63 @@ def _parse_window(value: str, option: str) -> tuple[int, int]:
 
 
 def _event_study_report(result: EventStudyResult) -> str:
-    """The public summary as text: aggregates only, no fund or security identity."""
+    """The public summary as text: aggregates only, no fund or security identity.
+
+    Daily and quarterly sections are printed separately, each with its own
+    event accounting and CAR statistics; they are never pooled.
+    """
     summary = result.to_public_json()
-    skipped = summary.get("skipped", {})
-    skipped_text = ", ".join(f"{reason}={count}" for reason, count in sorted(skipped.items()))
     bootstrap = summary.get("bootstrap", {})
     window = summary.get("window", ())
     lines = [
         "event study — exploratory aggregate statistics, not investment advice",
-        (
-            f"events {summary.get('n_events', 0)}: used {summary.get('n_used', 0)}"
-            + (f"; skipped {skipped_text}" if skipped_text else "")
-        ),
         (
             f"model {summary.get('model')} · benchmark {summary.get('benchmark')} · "
             f"window {list(window)} · bootstrap {bootstrap.get('resamples')} resamples "
             f"({bootstrap.get('method')}, {bootstrap.get('level')})"
         ),
     ]
-    windows = summary.get("windows", {})
-    for label, stats in windows.items():
-        mean_car = stats.get("mean_car")
-        if mean_car is None:
-            lines.append(f"  CAR{label}: not estimable (n={stats.get('n', 0)})")
-            continue
-        t_stat = stats.get("t_stat")
-        low = stats.get("ci_low")
-        high = stats.get("ci_high")
-        ci = "n/a" if low is None or high is None else f"[{low:+.4f}, {high:+.4f}]"
-        t_text = "n/a" if t_stat is None else f"{t_stat:+.2f}"
+    sections = summary.get("by_source_kind")
+    if not isinstance(sections, dict):
+        sections = {}
+    kinds = [
+        kind
+        for kind in ("daily", "quarterly")
+        if isinstance(sections.get(kind), dict) and sections[kind].get("n_events", 0) > 0
+    ]
+    if not kinds:
+        kinds = ["daily"]
+    for kind in kinds:
+        section = sections.get(kind)
+        if not isinstance(section, dict):
+            section = {
+                "n_events": summary.get("n_events", 0),
+                "n_used": summary.get("n_used", 0),
+                "skipped": summary.get("skipped", {}),
+                "windows": summary.get("windows", {}),
+            }
+        skipped = section.get("skipped", {})
+        skipped_text = ", ".join(f"{reason}={count}" for reason, count in sorted(skipped.items()))
         lines.append(
-            f"  CAR{label}: mean {mean_car:+.4f} t={t_text} "
-            f"bootstrap 95% CI {ci} n={stats.get('n', 0)}"
+            f"{kind} events {section.get('n_events', 0)}: "
+            f"used {section.get('n_used', 0)}"
+            + (f"; skipped {skipped_text}" if skipped_text else "")
         )
+        windows = section.get("windows", {})
+        for label, stats in windows.items():
+            mean_car = stats.get("mean_car")
+            if mean_car is None:
+                lines.append(f"  CAR{label}: not estimable (n={stats.get('n', 0)})")
+                continue
+            t_stat = stats.get("t_stat")
+            low = stats.get("ci_low")
+            high = stats.get("ci_high")
+            ci = "n/a" if low is None or high is None else f"[{low:+.4f}, {high:+.4f}]"
+            t_text = "n/a" if t_stat is None else f"{t_stat:+.2f}"
+            lines.append(
+                f"  CAR{label}: mean {mean_car:+.4f} t={t_text} "
+                f"bootstrap 95% CI {ci} n={stats.get('n', 0)}"
+            )
     return "\n".join(lines)
 
 
