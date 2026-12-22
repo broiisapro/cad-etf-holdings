@@ -538,6 +538,25 @@ def test_cached_figi_resolver_refuses_ambiguous_us_ticker_listings(tmp_path: Pat
     assert resolve.ambiguous_count == 1
 
 
+def test_cached_figi_resolver_normalizes_security_id_values(tmp_path: Path) -> None:
+    cache = tmp_path / "openfigi"
+    _cross_listed_us_security(cache, "CA600000AA15", "NWM")
+    resolve = cached_figi_resolver(cache)
+
+    assert resolve("ISIN: ca600000aa15 ", None, None) == "NWM"
+
+
+def test_cached_figi_resolver_keeps_listing_rows_in_the_first_snapshot(tmp_path: Path) -> None:
+    cache = tmp_path / "openfigi"
+    _cross_listed_us_security(cache, "CA600000AA15", "NWM")
+    resolve = cached_figi_resolver(cache)
+    assert resolve("ISIN:CA600000AA15", None, None) == "NWM"
+
+    _cross_listed_us_security(cache, "CA600000AA16", "FGH")
+    assert resolve("ISIN:CA600000AA16", None, None) is None
+    assert cached_figi_resolver(cache)("ISIN:CA600000AA16", None, None) == "FGH"
+
+
 def test_cached_figi_resolver_does_not_create_a_missing_cache_dir(tmp_path: Path) -> None:
     cache = tmp_path / "missing"
     resolve = cached_figi_resolver(cache)
