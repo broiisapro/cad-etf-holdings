@@ -316,15 +316,22 @@ PURPOSE_RULES = replace(
 # Evolve prints the Top 25 Positions on the left and a small sector mix on
 # the right; the listed holdings' total ("Total 97.46%") is only printed at
 # the foot of the left column, so the total pattern anchors at a line start
-# and the extraction is scoped to the left column.
+# and the extraction is scoped to the left column. A long name wraps below the
+# line that carries its weight, so the wrapped-name pass joins the tail; the
+# table is scoped to its heading ("Top 25 Positions" or "All Positions") and
+# ends at the footer, whose lines must never be joined to the last name.
 EVOLVE_RULES = replace(
     DEFAULT_RULES,
     name="evolve",
     column_scope="left",
     column_split=348.0,
+    wrapped_names=True,
+    max_weight_percent=200.0,
+    sector_grouping=False,
+    section_start_patterns=(r"^(?:top\s+\d+|all)\s+positions\b",),
+    section_end_patterns=(r"^the\s+summary\s+of\s+investment\b",),
     skip_patterns=(
         r"^value$",
-        r"^top\s+25\s+positions\b",
         *DEFAULT_RULES.skip_patterns,
     ),
     total_patterns=(

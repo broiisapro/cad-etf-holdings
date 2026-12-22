@@ -25,6 +25,7 @@ from etfh.storage import RawStore
 from etfh.types import AssetClass, Decision, FileFormat, RawFile, SourceKind
 
 PdfRow = tuple[str, str] | str
+GlobalXLine = str | tuple[str, str] | list[tuple[str, float | None, float]]
 
 _PAGE_WIDTH, _PAGE_HEIGHT = letter
 _LEFT = 72.0
@@ -407,6 +408,88 @@ def write_globalx_complete_lookalike(
         "The summary of investment portfolio may change due to the ongoing portfolio "
         "transactions of the ETF.",
     )
+    pdf.save()
+    return path
+
+
+def write_globalx_mix_lookalike(
+    path: Path,
+    *,
+    mix: Sequence[tuple[str, str, str]],
+    holdings: Sequence[GlobalXLine],
+    total_dollars: str = "$ 29,148,812",
+    heading: str = "Top Holdings",
+    index_heading: str | None = None,
+    index_rows: Sequence[tuple[str, str]] = (),
+    footer: str = "The summary of investment portfolio may change due to ongoing transactions.",
+) -> Path:
+    """Write a fictional Global X-style page with free control of each line.
+
+    ``mix`` holds (name, dollars, percent) lines above the stated 100.00%
+    total. A holding is a caption or bare name fragment (``str``), a
+    (name, weight) pair, or a list of (text, x, baseline offset) pieces for one
+    printed row whose parts sit on slightly different baselines; an x of None
+    right-aligns the piece in the weight column. ``index_heading`` adds the
+    list of index constituents that swap-based funds print below their own
+    holdings, in a weight column further to the right.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pdf = canvas.Canvas(str(path), pagesize=letter, invariant=1)
+    pdf.setTitle("Summary of Investment Portfolio")
+    pdf.setAuthor("etfh test fixtures")
+    weight_x = 438.0
+
+    pdf.setFont("Helvetica-Bold", 10)
+    pdf.drawString(_LEFT, _TOP, "Global X Fictional Layout ETF (GXL:TSX)")
+    pdf.drawString(_LEFT, _TOP - 14, "Summary of Investment Portfolio")
+    pdf.setFont("Helvetica", 8)
+    pdf.drawString(_LEFT, _TOP - 28, "As at September 30, 2026")
+    pdf.drawRightString(weight_x, _TOP - 42, "% of ETF's")
+    pdf.drawString(_LEFT, _TOP - 52, "Asset Mix")
+    pdf.drawRightString(294, _TOP - 52, "Net Asset Value")
+    pdf.drawRightString(weight_x, _TOP - 52, "Net Asset Value")
+    y = _TOP - 64
+    for name, dollars, percent in mix:
+        pdf.drawString(_LEFT, y, name)
+        pdf.drawRightString(294, y, dollars)
+        pdf.drawRightString(weight_x, y, percent)
+        y -= 10
+    pdf.drawRightString(294, y, total_dollars)
+    pdf.drawRightString(weight_x, y, "100.00%")
+
+    y -= 24
+    pdf.drawRightString(weight_x, y, "% of ETF's")
+    y -= 10
+    pdf.drawString(_LEFT, y, heading)
+    pdf.drawRightString(weight_x, y, "Net Asset Value")
+    y -= 12
+    for line in holdings:
+        if isinstance(line, str):
+            pdf.drawString(_LEFT, y, line)
+        elif isinstance(line, tuple):
+            pdf.drawString(_LEFT, y, line[0])
+            pdf.drawRightString(weight_x, y, line[1])
+        else:
+            for text, x, offset in line:
+                if x is None:
+                    pdf.drawRightString(weight_x, y + offset, text)
+                else:
+                    pdf.drawString(x, y + offset, text)
+        y -= 10
+
+    if index_heading is not None:
+        y -= 12
+        pdf.drawString(_LEFT, y, index_heading)
+        pdf.drawRightString(_RIGHT, y, "% Weighting in")
+        y -= 10
+        pdf.drawString(_LEFT, y, "In the Underlying Index*")
+        pdf.drawRightString(_RIGHT, y, "Underlying Index")
+        for name, weight in index_rows:
+            y -= 10
+            pdf.drawString(_LEFT, y, name)
+            pdf.drawRightString(_RIGHT, y, weight)
+    pdf.setFont("Helvetica", 7)
+    pdf.drawString(_LEFT, y - 26, footer)
     pdf.save()
     return path
 
@@ -834,6 +917,44 @@ def write_purpose_overweight_lookalike(path: Path) -> Path:
 _EVOLVE_LEFT_WEIGHT = 336.0
 _EVOLVE_RIGHT = 360.0
 _EVOLVE_RIGHT_WEIGHT = 568.0
+
+
+def write_evolve_wrapped_lookalike(path: Path, *, heading: str = "Top 25 Positions") -> Path:
+    """Write a fictional Evolve-style disclosure whose names wrap below their weight.
+
+    The section banner sits above the table and the footer lines below it;
+    neither may be joined to a holding's name.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pdf = canvas.Canvas(str(path), pagesize=letter, invariant=1)
+    pdf.setTitle("Quarterly Portfolio Disclosure")
+    pdf.setAuthor("etfh test fixtures")
+    pdf.setFont("Helvetica", 9)
+    pdf.drawString(44.0, _TOP, "As at September 30, 2026")
+    pdf.drawString(44.0, _TOP - 16, "TOP HOLDINGS & SECTOR MIX")
+    pdf.drawString(44.0, _TOP - 40, heading)
+    pdf.drawRightString(_EVOLVE_LEFT_WEIGHT, _TOP - 40, "% of Net Asset")
+    pdf.drawRightString(_EVOLVE_LEFT_WEIGHT, _TOP - 50, "Value")
+    y = _TOP - 66
+    for name, tail, weight in (
+        ("Northwind Materials Inc", None, "30.00%"),
+        ("Foxglove NASDAQ Technology Enhanced Yield Index", "ETF", "12.50%"),
+        ("Actions Privilegiees Quarrystone Energie", "Inc", "2.16%"),
+        ("Birchwood Timber Corp", None, "1.40%"),
+    ):
+        pdf.drawString(44.0, y, name)
+        pdf.drawRightString(_EVOLVE_LEFT_WEIGHT, y, weight)
+        if tail is not None:
+            y -= 10
+            pdf.drawString(44.0, y, tail)
+        y -= 15
+    pdf.drawString(200.0, y, "Total")
+    pdf.drawRightString(_EVOLVE_LEFT_WEIGHT, y, "46.06%")
+    pdf.setFont("Helvetica", 7)
+    pdf.drawString(44.0, y - 30, "The Summary of Investment Portfolio may change due to trades.")
+    pdf.drawString(44.0, y - 41, "updates are available at www.example.invalid.")
+    pdf.save()
+    return path
 
 
 def write_evolve_lookalike(path: Path, *, as_of: str = "June 30, 2026") -> Path:
