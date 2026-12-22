@@ -1117,6 +1117,8 @@ def _render_metrics(metrics: MetricsSummary) -> list[str]:
         f"  findings: {metrics.errors} error(s), {metrics.warnings} warning(s), "
         f"{metrics.infos} info(s)"
     )
+    lines.append(f"  flow checks: {metrics.flow_warnings} warning(s) (warnings only)")
+    lines.extend(f"    {check}: {count}" for check, count in metrics.flow_checks)
     if metrics.excluded_files:
         lines.append("  excluded files:")
         for entry in metrics.excluded_files:
@@ -1223,7 +1225,11 @@ def _markdown_metrics(metrics: MetricsSummary) -> list[str]:
         f"- funds with metrics: {len(metrics.funds)}",
         f"- findings: {metrics.errors} error(s), {metrics.warnings} warning(s), "
         f"{metrics.infos} info(s)",
+        f"- flow checks: {metrics.flow_warnings} warning(s) (warnings only)",
     ]
+    if metrics.flow_checks:
+        breakdown = ", ".join(f"{check} ({count})" for check, count in metrics.flow_checks)
+        lines.append(f"- flow-check counts: {breakdown}")
     if metrics.latest_by_issuer:
         latest = ", ".join(
             f"{issuer} {day.isoformat()}" for issuer, day in metrics.latest_by_issuer
@@ -1363,6 +1369,8 @@ def _metrics_payload(metrics: MetricsSummary) -> dict[str, Any]:
         "errors": metrics.errors,
         "warnings": metrics.warnings,
         "infos": metrics.infos,
+        "flow_warnings": metrics.flow_warnings,
+        "flow_checks": [{"check": check, "count": count} for check, count in metrics.flow_checks],
         "excluded_files": [
             {
                 "source_id": entry.source_id,

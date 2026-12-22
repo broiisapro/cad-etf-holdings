@@ -65,6 +65,7 @@ EXPECTED_REPORT = (
     "  funds with metrics: 0\n"
     "  latest as-of per issuer: none\n"
     "  findings: 0 error(s), 0 warning(s), 0 info(s)\n"
+    "  flow checks: 0 warning(s) (warnings only)\n"
 )
 
 
