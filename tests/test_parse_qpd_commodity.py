@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from etfh.parse.qpd_pdf import QpdPdfParser
 from etfh.schema import ParsedHoldings
 from etfh.types import ParsedFile
@@ -71,3 +73,19 @@ def test_bullion_table_notes_every_metal_line_as_evidence(tmp_path: Path) -> Non
         "commodity_quantity=Silver Bullion (1,250,000 oz); 100 oz Silver Bars; "
         "Platinum 5,000 grams; Palladium, 40 troy ounces*"
     ]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Gold Bullion",
+        "Physical Gold",
+        "Allocated Silver (ounces)",
+        "Gold Bullion (1)",
+        "Gold - 12,345.678 oz.",
+        "1 kg Gold Ingots",
+    ],
+)
+def test_bullion_spellings_are_commodities(tmp_path: Path, name: str) -> None:
+    parsed = _parse_table(tmp_path, [(name, "99.00")], total="99.00")
+    assert parsed.frame["asset_class"].to_list() == ["commodity"]
