@@ -356,12 +356,17 @@ def install_fake_analytics() -> Iterator[ModuleType]:
 
 def _evict_dashboard_modules() -> None:
     """Drop dashboard modules that hold a bound ``etfh.analytics`` reference."""
+    import etfh
     import etfh.dashboard
 
-    for name in ("app", "quality"):
+    for name in ("app", "quality", "owners", "trends"):
         sys.modules.pop(f"etfh.dashboard.{name}", None)
         if getattr(etfh.dashboard, name, None) is not None:
             delattr(etfh.dashboard, name)
+    for name in ("flowcheck", "trends"):
+        sys.modules.pop(f"etfh.{name}", None)
+        if getattr(etfh, name, None) is not None:
+            delattr(etfh, name)
 
 
 def make_empty_db(path: Path) -> Path:
@@ -643,6 +648,9 @@ METRICS_DB_STALE_AS_OF = date(2026, 9, 1)
 METRICS_DB_FUNDS = ["BAD", "FLOW", "HOLD", "ONE"]
 """Fund tickers in the metrics database, in the order the dashboard lists them."""
 
+FLOWCHECK_DB_AS_OF = METRICS_DB_AS_OF
+"""The as-of date the flow-check warnings database is designed for."""
+
 _METRICS_DB_SHA = {
     "holdings_bad": "1" * 64,
     "holdings_flow": "2" * 64,
@@ -651,6 +659,8 @@ _METRICS_DB_SHA = {
     "metrics_flow": "5" * 64,
     "metrics_one": "6" * 64,
     "metrics_bad": "7" * 64,
+    "holdings_warn": "8" * 64,
+    "metrics_warn": "9" * 64,
 }
 _METRICS_KNOWN_AT = datetime(2026, 10, 22, 22, tzinfo=UTC)
 
@@ -658,10 +668,10 @@ _METRICS_KNOWN_AT = datetime(2026, 10, 22, 22, tzinfo=UTC)
 def make_metrics_db(path: Path) -> Path:
     """A build-shaped database with a two-day metrics look-alike.
 
-    ``FLOW`` has holdings and two metrics dates (so a flow is estimable),
-    ``ONE`` has one stale metrics date, ``HOLD`` has holdings only and ``BAD``
-    has an excluded metrics input with an error finding. A warning on
-    ``FLOW``'s metrics input exercises the store-wide QA counts.
+    ``FLOW`` has holdings and two consistent metrics dates (so a flow is
+    estimable), ``ONE`` has one stale metrics date, ``HOLD`` has holdings only
+    and ``BAD`` has an excluded metrics input with an error finding. A warning
+    on ``FLOW``'s metrics input exercises the store-wide QA counts.
     """
     from etfh.build import DDL_SOURCES
     from etfh.schema import (
@@ -873,6 +883,87 @@ def make_metrics_db(path: Path) -> Path:
                     "error",
                     "nav_per_unit=-1.0000 must be > 0",
                     True,
+                ),
+            ],
+        )
+    finally:
+        con.close()
+    return path
+
+
+def make_flowcheck_db(path: Path) -> Path:
+    """The metrics dashboard database plus a fund whose metrics trip flow checks.
+
+    ``WARN`` has a two-date series with a 30 % NAV move and an AUM that does not
+    equal shares x NAV, so :func:`etfh.flowcheck.flow_checks` reports warnings
+    for it while the other funds stay as in :func:`make_metrics_db`.
+    """
+    make_metrics_db(path)
+    con = duckdb.connect(str(path))
+    try:
+        con.executemany(
+            "INSERT INTO file_versions VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    "flow_daily",
+                    "WARN",
+                    METRICS_DB_AS_OF,
+                    1,
+                    _METRICS_KNOWN_AT,
+                    _METRICS_DB_SHA["holdings_warn"],
+                    "raw/warn.csv",
+                    "included",
+                ),
+                (
+                    "flow_metrics",
+                    "WARN",
+                    METRICS_DB_AS_OF,
+                    1,
+                    _METRICS_KNOWN_AT,
+                    _METRICS_DB_SHA["metrics_warn"],
+                    "raw/warn-metrics.json",
+                    "included",
+                ),
+            ],
+        )
+        holding = _quality_holding(
+            "WARN",
+            "flow_daily",
+            _METRICS_DB_SHA["holdings_warn"],
+            security_id="ISIN:CA600008AA36",
+            name="Linden Grid Ltd.",
+            weight=1.0,
+            as_of=METRICS_DB_AS_OF,
+            known_at=_METRICS_KNOWN_AT,
+        )
+        placeholders = ", ".join("?" for _ in _HOLDINGS_COLUMNS)
+        con.execute(f"INSERT INTO holdings VALUES ({placeholders})", list(holding))
+        con.executemany(
+            "INSERT INTO fund_metrics VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    "WARN",
+                    date(2026, 10, 21),
+                    _METRICS_KNOWN_AT,
+                    1,
+                    10.0,
+                    100_000.0,
+                    1_000_000.0,
+                    "CAD",
+                    "flow_metrics",
+                    _METRICS_DB_SHA["metrics_warn"],
+                ),
+                (
+                    "WARN",
+                    METRICS_DB_AS_OF,
+                    _METRICS_KNOWN_AT,
+                    1,
+                    13.0,
+                    100_000.0,
+                    1_500_000.0,
+                    "CAD",
+                    "flow_metrics",
+                    _METRICS_DB_SHA["metrics_warn"],
                 ),
             ],
         )

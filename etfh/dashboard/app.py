@@ -21,9 +21,16 @@ import streamlit as st
 from streamlit.delta_generator import DeltaGenerator
 
 from etfh import analytics
+from etfh import ownership as ownership_engine
+from etfh import trends as trends_engine
 from etfh.build import connect
-from etfh.dashboard import demo, quality, weekly
-from etfh.dashboard.format import format_amount, format_number, percent
+from etfh.dashboard import demo, owners, quality, trends, weekly
+from etfh.dashboard.format import (
+    format_amount,
+    format_count,
+    format_number,
+    percent,
+)
 
 DEFAULT_DB_PATH = "./build/etfh.duckdb"
 CHANGE_WINDOWS: dict[str, int] = {
@@ -83,6 +90,94 @@ def flows_chart(flows: pl.DataFrame) -> alt.Chart:
             ],
         )
         .properties(title="Estimated daily flows")
+    )
+    return chart
+
+
+def ownership_history_chart(
+    history: pl.DataFrame,
+    *,
+    title: str = "Combined weight across owners",
+) -> alt.Chart:
+    """Line chart of a security's summed weight across complete owner funds."""
+    chart: alt.Chart = (
+        alt.Chart(history)
+        .mark_line(point=True)
+        .encode(
+            x=alt.X("asof:T", title=None),
+            y=alt.Y(
+                "total_weight:Q",
+                title="Combined weight",
+                axis=alt.Axis(format=".1%"),
+            ),
+            tooltip=[
+                alt.Tooltip("asof:T", title="As of"),
+                alt.Tooltip("n_funds:Q", title="Funds"),
+                alt.Tooltip("total_weight:Q", title="Total weight", format=".2%"),
+                alt.Tooltip("total_value:Q", title="Total value", format=",.2f"),
+            ],
+        )
+        .properties(title=title, height=260)
+    )
+    return chart
+
+
+def concentration_chart(series: pl.DataFrame) -> alt.Chart:
+    """Line chart of a fund's top-10 weight over the selected window."""
+    chart: alt.Chart = (
+        alt.Chart(series)
+        .mark_line(point=True)
+        .encode(
+            x=alt.X("asof:T", title=None),
+            y=alt.Y("top10_weight:Q", title="Top 10 weight", axis=alt.Axis(format=".0%")),
+            tooltip=[
+                alt.Tooltip("asof:T", title="As of"),
+                alt.Tooltip("as_of_date:T", title="Portfolio date"),
+                alt.Tooltip("n_holdings:Q", title="Holdings"),
+                alt.Tooltip("top10_weight:Q", title="Top 10 weight", format=".2%"),
+                alt.Tooltip("hhi:Q", title="HHI", format=".4f"),
+            ],
+        )
+        .properties(title="Top 10 weight", height=240)
+    )
+    return chart
+
+
+def turnover_chart(series: pl.DataFrame) -> alt.Chart:
+    """Bar chart of a fund's daily turnover; rows without a value are omitted."""
+    data = series.filter(pl.col("turnover").is_not_null())
+    chart: alt.Chart = (
+        alt.Chart(data)
+        .mark_bar()
+        .encode(
+            x=alt.X("asof:T", title=None),
+            y=alt.Y("turnover:Q", title="Turnover", axis=alt.Axis(format=".1%")),
+            tooltip=[
+                alt.Tooltip("asof:T", title="As of"),
+                alt.Tooltip("as_of_date:T", title="Portfolio date"),
+                alt.Tooltip("turnover:Q", title="Turnover", format=".2%"),
+            ],
+        )
+        .properties(title="Daily turnover (0.5 × Σ|Δw|)", height=240)
+    )
+    return chart
+
+
+def pair_overlap_chart(series: pl.DataFrame, *, title: str) -> alt.Chart:
+    """Line chart of a fund pair's overlap over the selected window."""
+    chart: alt.Chart = (
+        alt.Chart(series)
+        .mark_line(point=True)
+        .encode(
+            x=alt.X("asof:T", title=None),
+            y=alt.Y("overlap:Q", title="Overlap", axis=alt.Axis(format=".0%")),
+            tooltip=[
+                alt.Tooltip("asof:T", title="As of"),
+                alt.Tooltip("overlap:Q", title="Overlap", format=".2%"),
+                alt.Tooltip("n_common:Q", title="Common holdings"),
+            ],
+        )
+        .properties(title=title, height=240)
     )
     return chart
 
@@ -219,6 +314,20 @@ def render_metrics(con: duckdb.DuckDBPyConnection, fund: str, asof: date) -> Non
         else:
             st.caption("No flow estimate yet: the known dates do not carry two share counts.")
     st.caption(f"Method: {view.method}")
+    render_flow_checks(view.flow_checks)
+
+
+def render_flow_checks(findings: tuple[quality.FlowFinding, ...]) -> None:
+    """Flow-check warnings for the selected fund as of the selected date."""
+    if not findings:
+        st.caption("No flow-check warnings.")
+        return
+    for finding in findings:
+        st.warning(
+            f"Flow check {finding.check} as of {finding.as_of_date.isoformat()} "
+            f"({finding.source_id}): {finding.detail}"
+        )
+    st.caption(f"Flow checks: {len(findings)} warning(s).")
 
 
 def render_fund(con: duckdb.DuckDBPyConnection, fund: str, asof: date) -> None:
@@ -389,6 +498,189 @@ def render_heatmap(con: duckdb.DuckDBPyConnection, funds: list[str], asof: date)
     st.altair_chart(heatmap_chart(matrix), width="stretch")
 
 
+def render_owners(con: duckdb.DuckDBPyConnection, asof: date) -> None:
+    """Who holds a chosen security across tracked funds, and how that changed."""
+    st.subheader("Security owners")
+    st.caption(
+        "Funds holding one security as of the selected date; values use each fund's "
+        "published same-date AUM only. Top-holdings-only lists are excluded unless included."
+    )
+    query_column, partial_column, window_column = st.columns([2.8, 1.5, 1.2])
+    query = query_column.text_input(
+        "Security",
+        value="",
+        key="owners_query",
+        placeholder="Ticker, MIC:TICKER, ISIN/CUSIP/FIGI or security name",
+    )
+    include_partial = partial_column.checkbox(
+        "Include partial lists",
+        value=False,
+        key="owners_include_partial",
+    )
+    window_label = window_column.selectbox(
+        "History window",
+        list(owners.OWNERS_WINDOWS),
+        index=0,
+        key="owners_window",
+    )
+    if not query.strip():
+        st.caption("Enter a ticker, MIC:TICKER (for example XTSE:MAPL), security id or name.")
+        return
+    try:
+        candidates = ownership_engine.lookup_security(con, query)
+    except duckdb.Error as exc:
+        st.caption(f"Ownership data is not available in this database yet: {exc}")
+        return
+    if candidates.is_empty():
+        st.warning(f"No security matches {query!r}.")
+        return
+    if candidates.height > 1:
+        st.warning(f"{query!r} matches {candidates.height} securities; narrow the query.")
+        st.dataframe(candidates, width="stretch", hide_index=True)
+        return
+    candidate = candidates.row(0, named=True)
+    security_id = str(candidate["security_id"])
+    name = None if candidate["security_name"] is None else str(candidate["security_name"])
+    st.subheader(name if name else security_id)
+    st.caption(f"Security id: {security_id}")
+    start = owners.window_start(asof, owners.OWNERS_WINDOWS[window_label])
+    try:
+        snapshot = ownership_engine.owners(con, security_id, asof, include_partial=include_partial)
+        history = ownership_engine.ownership_history(
+            con, security_id, start, asof, include_partial=include_partial
+        )
+    except (ownership_engine.SecurityNotFoundError, ValueError, duckdb.Error) as exc:
+        st.caption(
+            f"Ownership data is not available for {security_id} as of {asof.isoformat()}: {exc}"
+        )
+        return
+
+    complete = snapshot.filter(~pl.col("partial"))
+    totals = owners.owner_totals(complete)
+    if snapshot.is_empty():
+        st.caption(f"No owner of {security_id} is known as of {asof.isoformat()}.")
+    else:
+        metrics = st.columns(3)
+        metrics[0].metric(
+            "Owning funds" if not include_partial else "Complete owners",
+            totals.funds_label,
+        )
+        metrics[1].metric("Combined weight", totals.weight_label)
+        metrics[2].metric("Combined value", totals.value_label)
+        if totals.n_funds and totals.n_funds_with_value < totals.n_funds:
+            st.caption(
+                f"Value known for {format_count(totals.n_funds_with_value)} of "
+                f"{format_count(totals.n_funds)} owners (same-date published AUM only)."
+            )
+        partial_rows = snapshot.filter(pl.col("partial"))
+        if include_partial and not partial_rows.is_empty():
+            st.info(
+                f"{partial_rows.height} top-holdings-only owner(s) are flagged in the table "
+                "and excluded from the totals above."
+            )
+        st.dataframe(owners.owners_table(snapshot), width="stretch", hide_index=True)
+
+    st.subheader("Ownership history")
+    st.caption(f"{start.isoformat()} to {asof.isoformat()}; complete owners only in the chart.")
+    if history.is_empty():
+        st.caption("No ownership history is available for this window.")
+        return
+    st.altair_chart(ownership_history_chart(history), width="stretch")
+    st.dataframe(
+        owners.history_table(history, include_partial=include_partial),
+        width="stretch",
+        hide_index=True,
+    )
+
+
+def render_trends(
+    con: duckdb.DuckDBPyConnection,
+    funds: list[str],
+    fund: str,
+    asof: date,
+) -> None:
+    """Concentration and turnover for a fund, plus overlap against a peer."""
+    st.subheader(f"Fund trends — {fund}")
+    default_compare = next((ticker for ticker in funds if ticker != fund), fund)
+    compare_index = funds.index(default_compare) if default_compare in funds else 0
+    left, right = st.columns(2)
+    compare = left.selectbox(
+        "Compare with",
+        funds,
+        index=compare_index,
+        key=f"trends_compare_{fund}",
+    )
+    window_label = right.selectbox(
+        "Window",
+        list(trends.TRENDS_WINDOWS),
+        index=0,
+        key="trends_window",
+    )
+    start = asof - timedelta(days=trends.TRENDS_WINDOWS[window_label])
+    try:
+        series = trends_engine.fund_trends(con, fund, start, asof)
+    except (analytics.FundNotFoundError, ValueError, duckdb.Error) as exc:
+        st.caption(f"No trend data is available in this database yet: {exc}")
+        return
+    if series.is_empty():
+        st.caption(
+            f"No portfolio for {fund} is known between {start.isoformat()} and {asof.isoformat()}."
+        )
+        return
+    latest = trends.latest_fund_point(series)
+    if latest is None:  # pragma: no cover - guarded by the empty check above
+        return
+    metrics = st.columns(4)
+    metrics[0].metric("Fund holdings", format_count(latest.n_holdings))
+    metrics[1].metric("Fund top 10 weight", percent(latest.top10_weight))
+    metrics[2].metric("Fund HHI", format_number(latest.hhi, 4))
+    metrics[3].metric("Fund turnover", percent(latest.turnover))
+    st.caption(
+        f"Latest portfolio date {latest.as_of_date.isoformat()}; "
+        f"{format_count(series.height)} as-of date(s) in the window."
+    )
+    if latest.partial:
+        st.info(
+            "Top holdings only: partial quarterly or partial daily lists are flagged and "
+            "never mixed into turnover."
+        )
+    chart_left, chart_right = st.columns(2)
+    with chart_left:
+        st.altair_chart(concentration_chart(series), width="stretch")
+    with chart_right:
+        if series["turnover"].is_not_null().any():
+            st.altair_chart(turnover_chart(series), width="stretch")
+        else:
+            st.caption("Turnover needs two complete consecutive portfolios.")
+    st.dataframe(trends.fund_trends_table(series), width="stretch", hide_index=True)
+
+    st.subheader(f"Pair overlap — {fund} vs {compare}")
+    if compare == fund:
+        st.info("Select a different fund to compare.")
+        return
+    try:
+        pair_series = trends_engine.pair_trends(con, fund, compare, start, asof)
+    except (analytics.FundNotFoundError, ValueError, duckdb.Error) as exc:
+        st.caption(f"Pair trend data is not available: {exc}")
+        return
+    if pair_series.is_empty():
+        st.caption(f"No overlapping as-of dates for {fund} and {compare} in this window.")
+        return
+    latest_pair = trends.latest_pair_point(pair_series)
+    if latest_pair is None:  # pragma: no cover - guarded by the empty check above
+        return
+    pair_metrics = st.columns(2)
+    pair_metrics[0].metric("Pair overlap", percent(latest_pair.overlap))
+    pair_metrics[1].metric("Common holdings", format_count(latest_pair.n_common))
+    if latest_pair.partial:
+        st.info("Top holdings only: at least one side is partial.")
+    st.altair_chart(
+        pair_overlap_chart(pair_series, title=f"Overlap: {fund} vs {compare}"),
+        width="stretch",
+    )
+    st.dataframe(trends.pair_trends_table(pair_series), width="stretch", hide_index=True)
+
+
 def render(con: duckdb.DuckDBPyConnection, *, db_file: Path, demo_mode: bool = False) -> None:
     """Render the whole dashboard against an open read-only connection."""
     try:
@@ -415,8 +707,8 @@ def render(con: duckdb.DuckDBPyConnection, *, db_file: Path, demo_mode: bool = F
         else:
             st.caption(f"Database: {db_path()}")
 
-    fund_tab, week_tab, overlap_tab, heatmap_tab = st.tabs(
-        ["Fund", "This week", "Overlap", "Heatmap"]
+    fund_tab, week_tab, overlap_tab, heatmap_tab, owners_tab, trends_tab = st.tabs(
+        ["Fund", "This week", "Overlap", "Heatmap", "Owners", "Trends"]
     )
     with fund_tab:
         render_fund(con, fund, asof)
@@ -426,6 +718,10 @@ def render(con: duckdb.DuckDBPyConnection, *, db_file: Path, demo_mode: bool = F
         render_overlap(con, funds, asof)
     with heatmap_tab:
         render_heatmap(con, funds, asof)
+    with owners_tab:
+        render_owners(con, asof)
+    with trends_tab:
+        render_trends(con, funds, fund, asof)
 
 
 def main(*, force_demo: bool = False) -> None:
