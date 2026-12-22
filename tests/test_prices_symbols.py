@@ -352,6 +352,60 @@ def test_cached_figi_resolver_formats_class_shares_from_a_listing(
     assert resolve("ISIN:CA600000AA15", None, None) == "FGH-A"
 
 
+def test_cached_figi_resolver_maps_a_cusip_to_its_listing_rows(tmp_path: Path) -> None:
+    cache = tmp_path / "openfigi"
+    _write_cache_entry(
+        cache,
+        "ID_CUSIP",
+        "600000AA1",
+        "BBG000CA0001",
+        listings=[
+            _listing("NWM", "US", "BBG000US0001"),
+            _listing("NWM", "CT", "BBG000CA0001"),
+        ],
+    )
+    resolve = cached_figi_resolver(cache)
+
+    assert resolve("CUSIP:600000AA1", None, None) == "NWM"
+
+
+def test_cached_figi_resolver_ignores_a_us_listing_without_a_ticker(tmp_path: Path) -> None:
+    cache = tmp_path / "openfigi"
+    _write_cache_entry(
+        cache,
+        "ID_ISIN",
+        "CA600000AA15",
+        "BBG000CA0001",
+        listings=[
+            _listing(None, "US", "BBG000US0001"),
+            _listing("NWM", "CT", "BBG000CA0001"),
+        ],
+    )
+    resolve = cached_figi_resolver(cache)
+
+    assert resolve("ISIN:CA600000AA15", None, None) is None
+    assert resolve.ambiguous_count == 0
+
+
+def test_cached_figi_resolver_counts_figi_listing_ambiguity(tmp_path: Path) -> None:
+    cache = tmp_path / "openfigi"
+    _write_cache_entry(
+        cache,
+        "ID_ISIN",
+        "CA600000AA15",
+        "BBG000CA0001",
+        listings=[
+            _listing("NWM", "UN", "BBG000US0001"),
+            _listing("NWM", "UW", "BBG000US0002"),
+            _listing("NWM", "CT", "BBG000CA0001"),
+        ],
+    )
+    resolve = cached_figi_resolver(cache)
+
+    assert resolve("FIGI:BBG000CA0001", None, None) is None
+    assert resolve.ambiguous_count == 1
+
+
 def test_cached_figi_resolver_maps_a_figi_id_through_its_listing_rows(tmp_path: Path) -> None:
     cache = tmp_path / "openfigi"
     _cross_listed_us_security(cache, "CA600000AA15", "NWM")
