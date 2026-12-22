@@ -2,10 +2,12 @@
 
 The digest answers, for one week, what every tracked fund added, dropped and
 reweighted, how much it turned over, how concentrated it is, how much money its
-share count implies moved, and which fund pairs became more or less similar. It
-is computed from the point-in-time tables (D7, D30), so it never sees a file
+share count implies moved, how its top-10 weight and turnover moved over the
+last eight weeks, which securities the most tracked funds hold and how that
+breadth changed, and which fund pairs became more or less similar. It is
+computed from the point-in-time tables (D7, D30), so it never sees a file
 published after the week end, and it serialises to the versioned document of
-interfaces-08 §3::
+interfaces-08 §3 (``schema_version`` 2; v1 readers stay supported)::
 
     from etfh.digest import build_digest, default_week_end, validate_digest
 
@@ -24,6 +26,8 @@ The package is deliberately small and layered:
 - :mod:`etfh.digest.window` — the Friday week and its D30 cutoff;
 - :mod:`etfh.digest.policy` — the D79 disclosure rule;
 - :mod:`etfh.digest.compare` — snapshot selection and the week comparison;
+- :mod:`etfh.digest.ownership` — top securities by how many tracked funds hold them;
+- :mod:`etfh.digest.trend` — per-fund weekly top-10 weight and turnover points;
 - :mod:`etfh.digest.schema` — the document schema and ``validate_digest``;
 - :mod:`etfh.digest.document` — assembling the document.
 """

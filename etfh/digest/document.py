@@ -1,19 +1,24 @@
 """Build the weekly "what changed" digest document (FR-3.1 data half).
 
 ``build_digest`` turns one built database into the JSON-ready document of
-interfaces-08 §3: for every fund with a comparable portfolio by ``week_end``,
-what was added, dropped, reweighted, how much the portfolio turned over, how
-concentrated it is, how much money the share count implies moved, and which fund
-pairs drifted apart or together. Publication policy (D79) decides per fund
-whether the security-level lines may appear at all.
+interfaces-08 §3 (``schema_version`` 2): for every fund with a comparable
+portfolio by ``week_end``, what was added, dropped, reweighted, how much the
+portfolio turned over, how concentrated it is, how much money the share count
+implies moved, how its top-10 weight and turnover moved over the last eight
+weeks, and which fund pairs drifted apart or together. The top-level
+``ownership`` section lists the securities held by the most tracked funds, with
+the change in the number of holding funds over the week. Publication policy
+(D79) decides per fund — and per security for the ownership list — whether the
+security-level lines may appear at all.
 
 Two properties the consumers rely on:
 
 - **point-in-time**: nothing published after :func:`etfh.asof.cutoff_utc` of the
   week end affects the document (D7, D30);
 - **deterministic**: the same database produces byte-identical
-  ``json.dumps(doc, sort_keys=True)``. Funds are ordered by ticker, overlap
-  shifts by size then ticker pair, change lines by size then identifier, and
+  ``json.dumps(doc, sort_keys=True)``. Funds are ordered by ticker, ownership
+  rows by breadth then identifier, overlap shifts by size then ticker pair,
+  change lines by size then identifier, trend points oldest to newest, and
   every float is rounded to six decimals with negative zero normalised.
 
 The document is deliberately silent about *why* a fund has no data: funds whose
@@ -33,8 +38,10 @@ import duckdb
 
 from etfh.analytics import FLOW_METHOD, FundNotFoundError, flows, overlap
 from etfh.digest.compare import compare_week
+from etfh.digest.ownership import FundOwnership, ownership_section
 from etfh.digest.policy import securities_disclosed
 from etfh.digest.schema import SCHEMA_VERSION, round_value
+from etfh.digest.trend import trend_points
 from etfh.digest.window import iso_date, known_by, week_start
 from etfh.registry import Fund, Source
 
@@ -49,6 +56,7 @@ def build_digest(
     sources: Mapping[str, Source],
     funds: Sequence[Fund],
     top_n: int = 10,
+    ownership_top_n: int = 10,
     overlap_threshold: float = 0.01,
 ) -> dict[str, Any]:
     """Return the digest document for the week ending on ``week_end``.
@@ -56,18 +64,22 @@ def build_digest(
     ``sources`` is the loaded ``config/sources.yaml`` registry and ``funds`` the
     loaded ``config/funds.csv`` universe; both decide the publication policy
     (D79). ``top_n`` caps the change lines per fund and the concentration cut;
+    ``ownership_top_n`` caps the top-level ``ownership`` list;
     ``overlap_threshold`` is the smallest absolute overlap shift worth listing.
     Validate the result with :func:`etfh.digest.validate_digest` before writing
     it anywhere.
     """
     if top_n < 1:
         raise ValueError(f"top_n must be a positive integer, got {top_n}")
+    if ownership_top_n < 1:
+        raise ValueError(f"ownership_top_n must be a positive integer, got {ownership_top_n}")
     if not math.isfinite(overlap_threshold) or overlap_threshold < 0:
         raise ValueError(f"overlap_threshold must be >= 0, got {overlap_threshold!r}")
     universe = _fund_universe(funds)
 
     start = week_start(week_end)
     entries: list[dict[str, Any]] = []
+    snapshots: list[FundOwnership] = []
     tickers: list[str] = []
     overlap_funds: list[str] = []
     for fund in universe:
@@ -97,7 +109,16 @@ def build_digest(
                 "flow_days": flow_days,
                 "flow_method": FLOW_METHOD,
                 "changes": comparison.changes[:top_n] if disclosed else [],
+                "trend": trend_points(con, fund.ticker, week_end, comparison, top_n=top_n),
             }
+        )
+        snapshots.append(
+            FundOwnership(
+                ticker=fund.ticker,
+                disclosed=disclosed,
+                start_rows=comparison.start.rows,
+                end_rows=comparison.end.rows,
+            )
         )
         tickers.append(fund.ticker)
         if comparison.known_at_week_start:
@@ -111,6 +132,7 @@ def build_digest(
         "public": bool(public),
         "demo": False,
         "funds": entries,
+        "ownership": ownership_section(snapshots, top_n=ownership_top_n),
         "overlap_shifts": _overlap_shifts(con, overlap_funds, start, week_end, overlap_threshold),
         "quality": _quality(con, universe, set(tickers)),
     }
