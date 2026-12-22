@@ -119,6 +119,8 @@ from etfh.secmaster.review import append_overrides, approve
 from etfh.site import render_site
 from etfh.spotcheck import spotcheck as run_spotcheck
 from etfh.storage import RawStore
+from etfh.trends import fund_trends as compute_fund_trends
+from etfh.trends import pair_trends as compute_pair_trends
 from etfh.types import Decision, SourceKind
 
 __all__ = ["app"]
@@ -646,6 +648,68 @@ def owners(
     _print_owners_snapshot(security_id, security_name, asof_date, include_partial, owners_frame)
 
 
+@app.command()
+def trends(
+    db: Annotated[Path, typer.Option("--db", help="built DuckDB file")],
+    from_date: Annotated[str, typer.Option("--from", help="series start as-of date")],
+    to_date: Annotated[str, typer.Option("--to", help="series end as-of date")],
+    fund: Annotated[
+        str | None, typer.Option("--fund", help="fund ticker for a fund series")
+    ] = None,
+    pair: Annotated[
+        str | None, typer.Option("--pair", help="two fund tickers separated by a comma")
+    ] = None,
+    json_output: Annotated[
+        bool, typer.Option("--json", help="print machine-readable JSON")
+    ] = False,
+) -> None:
+    """Show concentration, turnover or pair overlap time series.
+
+    Give exactly one of ``--fund X`` or ``--pair A,B`` with ``--from`` and
+    ``--to`` as-of dates. Each row is computed with the as-of rule for that
+    date; partial quarterly lists are flagged and never mixed into turnover.
+    """
+    if (fund is None) == (pair is None):
+        typer.echo("error: give exactly one of --fund or --pair", err=True)
+        raise typer.Exit(code=2)
+    fund_a: str | None = None
+    fund_b: str | None = None
+    if pair is not None:
+        parts = [part.strip() for part in pair.split(",")]
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            typer.echo("error: --pair must be two fund tickers separated by a comma", err=True)
+            raise typer.Exit(code=2)
+        fund_a, fund_b = parts
+    start = _parse_date(from_date, "--from")
+    end = _parse_date(to_date, "--to")
+    if start > end:
+        typer.echo("error: --from must not be after --to", err=True)
+        raise typer.Exit(code=2)
+    connection = _connect(db)
+    try:
+        if fund is not None:
+            fund_frame = compute_fund_trends(connection, fund, start, end)
+        else:
+            assert fund_a is not None and fund_b is not None
+            pair_frame = compute_pair_trends(connection, fund_a, fund_b, start, end)
+    except FundNotFoundError as error:
+        typer.echo(f"error: unknown fund {error.fund!r} in {db}", err=True)
+        raise typer.Exit(code=2) from None
+    finally:
+        connection.close()
+    if fund is not None:
+        if json_output:
+            typer.echo(_fund_trends_json(fund, start, end, fund_frame))
+            return
+        _print_fund_trends(fund, start, end, fund_frame)
+        return
+    assert fund_a is not None and fund_b is not None
+    if json_output:
+        typer.echo(_pair_trends_json(fund_a, fund_b, start, end, pair_frame))
+        return
+    _print_pair_trends(fund_a, fund_b, start, end, pair_frame)
+
+
 @app.command("backfill-qpd")
 def backfill_qpd_command(
     issuer: Annotated[str, typer.Option("--issuer", help="issuer as recorded in sources.yaml")],
@@ -712,7 +776,7 @@ def export(
         str, typer.Option("--funds", help="comma-separated fund tickers (default: all)")
     ] = "",
 ) -> None:
-    """Write derived aggregates (overlap, concentration, sector breakdown)."""
+    """Write derived aggregates (overlap, concentration, sector breakdown, trends)."""
     asof_date = _parse_date(asof, "--asof")
     fund_list = [part.strip() for part in funds.split(",") if part.strip()] or None
     connection = _connect(db)
@@ -1881,6 +1945,86 @@ def _print_ownership_history(
                 f"partial_value={_display_number(row['partial_value'], 2)}"
             )
         typer.echo(line)
+
+
+def _trend_decimal(value: float) -> str:
+    return f"{float(value):.6f}"
+
+
+def _fund_trends_json(fund: str, start: date, end: date, frame: pl.DataFrame) -> str:
+    rows = [
+        {
+            "asof": row["asof"].isoformat(),
+            "as_of_date": row["as_of_date"].isoformat(),
+            "n_holdings": row["n_holdings"],
+            "top10_weight": _trend_decimal(row["top10_weight"]),
+            "hhi": _trend_decimal(row["hhi"]),
+            "turnover": _decimal_or_none(row["turnover"], 6),
+            "partial": bool(row["partial"]),
+        }
+        for row in frame.iter_rows(named=True)
+    ]
+    payload = {
+        "mode": "fund",
+        "fund": fund,
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "rows": rows,
+    }
+    return json.dumps(payload, indent=2, ensure_ascii=False)
+
+
+def _print_fund_trends(fund: str, start: date, end: date, frame: pl.DataFrame) -> None:
+    typer.echo(
+        f"trends {fund} {start.isoformat()}..{end.isoformat()}: {frame.height} as-of date(s)"
+    )
+    for row in frame.iter_rows(named=True):
+        turnover = "-" if row["turnover"] is None else f"{row['turnover']:.4f}"
+        tag = "  [partial]" if row["partial"] else ""
+        typer.echo(
+            f"  {row['asof'].isoformat()}  as_of={row['as_of_date'].isoformat()}  "
+            f"holdings={row['n_holdings']}  top10={row['top10_weight']:.4f}  "
+            f"hhi={row['hhi']:.4f}  turnover={turnover}{tag}"
+        )
+
+
+def _pair_trends_json(fund_a: str, fund_b: str, start: date, end: date, frame: pl.DataFrame) -> str:
+    rows = [
+        {
+            "asof": row["asof"].isoformat(),
+            "as_of_date_a": row["as_of_date_a"].isoformat(),
+            "as_of_date_b": row["as_of_date_b"].isoformat(),
+            "overlap": _trend_decimal(row["overlap"]),
+            "n_common": row["n_common"],
+            "partial": bool(row["partial"]),
+        }
+        for row in frame.iter_rows(named=True)
+    ]
+    payload = {
+        "mode": "pair",
+        "fund_a": fund_a,
+        "fund_b": fund_b,
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "rows": rows,
+    }
+    return json.dumps(payload, indent=2, ensure_ascii=False)
+
+
+def _print_pair_trends(
+    fund_a: str, fund_b: str, start: date, end: date, frame: pl.DataFrame
+) -> None:
+    typer.echo(
+        f"overlap trends {fund_a}/{fund_b} {start.isoformat()}..{end.isoformat()}: "
+        f"{frame.height} as-of date(s)"
+    )
+    for row in frame.iter_rows(named=True):
+        tag = "  [partial]" if row["partial"] else ""
+        typer.echo(
+            f"  {row['asof'].isoformat()}  "
+            f"as_of={row['as_of_date_a'].isoformat()}/{row['as_of_date_b'].isoformat()}  "
+            f"overlap={row['overlap']:.4f}  common={row['n_common']}{tag}"
+        )
 
 
 def _overlap_json(result: OverlapResult) -> str:
