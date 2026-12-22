@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, date, datetime
+from pathlib import Path
 from typing import Any
 
+import duckdb
+import polars as pl
 import pytest
 
 from etfh import analytics
@@ -17,10 +21,46 @@ from etfh.trends import (
     pair_trends,
 )
 from tests._analytics_helpers import AS_OF, holding, make_con, standard_rows
+from tests._build_helpers import FIXTURES, build_fixture_db
+
+_GOLDEN = json.loads((FIXTURES / "expected_trends.json").read_text(encoding="utf-8"))
 
 
 def _at(day: date, hour: int = 22) -> datetime:
     return datetime(day.year, day.month, day.day, hour, tzinfo=UTC)
+
+
+def _normalize_fund_rows(frame: pl.DataFrame) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for row in frame.iter_rows(named=True):
+        rows.append(
+            {
+                "asof": row["asof"].isoformat(),
+                "as_of_date": row["as_of_date"].isoformat(),
+                "n_holdings": int(row["n_holdings"]),
+                "top10_weight": f"{row['top10_weight']:.6f}",
+                "hhi": f"{row['hhi']:.6f}",
+                "turnover": None if row["turnover"] is None else f"{row['turnover']:.6f}",
+                "partial": bool(row["partial"]),
+            }
+        )
+    return rows
+
+
+def _normalize_pair_rows(frame: pl.DataFrame) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for row in frame.iter_rows(named=True):
+        rows.append(
+            {
+                "asof": row["asof"].isoformat(),
+                "as_of_date_a": row["as_of_date_a"].isoformat(),
+                "as_of_date_b": row["as_of_date_b"].isoformat(),
+                "overlap": f"{row['overlap']:.6f}",
+                "n_common": int(row["n_common"]),
+                "partial": bool(row["partial"]),
+            }
+        )
+    return rows
 
 
 def test_fund_trends_matches_concentration_and_repeats_on_weekends() -> None:
@@ -339,3 +379,33 @@ def test_pair_trends_sums_duplicate_lines_and_flags_partial_lists() -> None:
     assert frame["overlap"].to_list() == pytest.approx([0.70])
     assert frame["n_common"].to_list() == [2]
     assert frame["partial"].to_list() == [True]
+
+
+@pytest.fixture(scope="module")
+def synthetic_db_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    out_dir = tmp_path_factory.mktemp("trends_build")
+    build_fixture_db(out_dir)
+    return out_dir / "etfh.duckdb"
+
+
+@pytest.fixture(scope="module")
+def synthetic_con(synthetic_db_path: Path) -> duckdb.DuckDBPyConnection:
+    connection = duckdb.connect(str(synthetic_db_path), read_only=True)
+    yield connection
+    connection.close()
+
+
+@pytest.mark.parametrize("fund", ["SYNA", "SYNB"])
+def test_golden_fund_trends_on_the_synthetic_store(
+    synthetic_con: duckdb.DuckDBPyConnection, fund: str
+) -> None:
+    frame = fund_trends(synthetic_con, fund, date(2026, 10, 29), date(2026, 11, 3))
+    key = f"fund_{fund.lower()}"
+    assert _normalize_fund_rows(frame) == _GOLDEN[key]["rows"]
+
+
+def test_golden_pair_trends_on_the_synthetic_store(
+    synthetic_con: duckdb.DuckDBPyConnection,
+) -> None:
+    frame = pair_trends(synthetic_con, "SYNA", "SYNB", date(2026, 10, 29), date(2026, 11, 3))
+    assert _normalize_pair_rows(frame) == _GOLDEN["pair_syna_synb"]["rows"]
