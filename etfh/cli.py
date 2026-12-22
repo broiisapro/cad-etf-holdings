@@ -47,6 +47,10 @@ Commands:
   sampled raw values next to normalized weights for the latest file per issuer.
 - ``export --db PATH --out DIR [--asof D] [--funds F1,F2,...]`` writes derived
   aggregates only (FR-1.12).
+- ``dataset build --db PATH --out DIR --asof D`` packages the derived aggregates
+  as a versioned, documented dataset release (CSV and Parquet tables,
+  ``DATA_DICTIONARY.md``, ``manifest.json``, ``SHA256SUMS``); aggregates only
+  (D79).
 - ``weekly --db PATH --out DIR [--week-end D] [--weeks N]
   [--public/--internal] [--demo]`` writes the static weekly digest site
   (FR-3.1): one document per week end, validated, then rendered to ``DIR``.
@@ -93,6 +97,7 @@ from etfh.backfill import BackfillError, backfill_qpd
 from etfh.build import build as run_build
 from etfh.build import connect as connect_duckdb
 from etfh.collect.registry import CollectError, collector_for
+from etfh.dataset import build_dataset
 from etfh.digest import build_digest, default_week_end, validate_digest
 from etfh.events import large_additions
 from etfh.eventstudy import EventStudyResult, run_event_study, write_outputs
@@ -818,6 +823,41 @@ def export(
         typer.echo(f"wrote {path}")
 
 
+dataset_app = typer.Typer(
+    help="Build versioned derived-aggregates dataset releases (D79).",
+    no_args_is_help=True,
+)
+
+
+@dataset_app.command("build")
+def dataset_build(
+    db: Annotated[Path, typer.Option("--db", help="built DuckDB file")],
+    out: Annotated[Path, typer.Option("--out", help="output directory")],
+    asof: Annotated[str, typer.Option("--asof", help="YYYY-MM-DD or 'today'")],
+) -> None:
+    """Package the derived aggregates as a versioned dataset release.
+
+    Writes CSV and Parquet tables (overlap matrix, concentration, sector and
+    country breakdowns, trends, flow aggregates), ``DATA_DICTIONARY.md``
+    generated from the table metadata, ``manifest.json`` and ``SHA256SUMS``.
+    Outputs are aggregates only (D79): no holdings rows and no security names,
+    identifiers or individual security weights.
+    """
+    asof_date = _parse_date(asof, "--asof")
+    connection = _connect(db)
+    try:
+        result = build_dataset(connection, out, asof=asof_date)
+    finally:
+        connection.close()
+    typer.echo(
+        f"dataset asof {asof_date.isoformat()}: {len(result.files)} file(s), "
+        f"{result.funds} fund(s), {sum(result.rows.values())} row(s) in {out}"
+    )
+    for name, rows in result.rows.items():
+        typer.echo(f"  {name}: {rows} row(s)")
+    typer.echo(f"wrote {Path(out) / 'manifest.json'}")
+
+
 _DEMO_SOURCE = "synthetic"
 _PRICE_SOURCE_ID = "tiingo_prices"
 
@@ -1253,6 +1293,7 @@ def sync_raw(
 
 
 app.add_typer(prices_app, name="prices")
+app.add_typer(dataset_app, name="dataset")
 
 review_app = typer.Typer(
     help="Review name-match proposals and record approved overrides.",
