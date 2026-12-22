@@ -108,6 +108,7 @@ from etfh.schema import (
     DDL_HOLDINGS_CHANGES,
     DDL_QA_EVENTS,
 )
+from etfh.secmaster.bondkey import bond_key_proposals
 from etfh.secmaster.names import name_proposals, reference_names
 from etfh.secmaster.reports import fuzzy_proposals, unmatched_report
 from etfh.storage import RawStore
@@ -1161,12 +1162,41 @@ def _write_name_proposals(reports_dir: Path, holdings: pl.DataFrame) -> int:
         & ~pl.col("asset_class").str.to_lowercase().is_in(["cash", "fx", "derivative"])
     )
     reference = reference_names([holdings])
-    proposals = name_proposals(
-        unmatched.select("fund_ticker", "security_name", "country", "weight"),
-        reference,
+    unmatched_view = unmatched.select("fund_ticker", "security_name", "country", "weight")
+    proposals = _merge_name_proposals(
+        name_proposals(unmatched_view, reference),
+        bond_key_proposals(unmatched_view, reference),
     )
     proposals.write_csv(reports_dir / "name_proposals.csv")
     return proposals.height
+
+
+def _merge_name_proposals(name_rows: pl.DataFrame, bond_rows: pl.DataFrame) -> pl.DataFrame:
+    """Combine name and bond-key proposals, preferring exact evidence per pair."""
+    if bond_rows.height == 0:
+        return name_rows
+    if name_rows.height == 0:
+        return bond_rows
+    combined = pl.concat([name_rows, bond_rows], how="vertical").sort(
+        [
+            "normalized_name",
+            "candidate_security_id",
+            "confidence",
+            "score",
+            "candidate_name",
+        ],
+        descending=[False, False, False, True, False],
+    )
+    unique = combined.unique(
+        subset=["normalized_name", "candidate_security_id"],
+        keep="first",
+        maintain_order=True,
+    )
+    return unique.sort(
+        ["total_weight", "normalized_name", "score", "candidate_security_id"],
+        descending=[True, False, True, False],
+        nulls_last=True,
+    )
 
 
 @lru_cache(maxsize=4)
