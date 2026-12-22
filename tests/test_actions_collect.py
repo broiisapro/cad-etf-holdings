@@ -307,6 +307,22 @@ def test_qa_exit_status_is_propagated_after_the_push(tmp_path: Path) -> None:
     result = _run(sandbox, qa_exit=3)
     assert result.returncode == 3
     assert "qa_exit=3" in result.stdout
+    assert "unmatched-weight threshold exceeded" in result.stderr
+    assert "raw files for 2026-10-23 were pushed before the build" in result.stderr
+    assert "::error::etfh qa exited 3" in result.stdout
+    tracked = _git("ls-tree", "-r", "--name-only", "main", cwd=sandbox.origin).splitlines()
+    assert f"raw/synthetic/SYNA/{_DAY}/20261023T120000Z.csv" in tracked
+    assert sandbox.summary.read_text(encoding="utf-8").endswith("**Exit status:** 3\n")
+
+
+def test_qa_exit_one_is_reported_clearly_after_the_push(tmp_path: Path) -> None:
+    sandbox = _sandbox(tmp_path)
+    result = _run(sandbox, qa_exit=1)
+    assert result.returncode == 1
+    assert "qa_exit=1" in result.stdout
+    assert "qa exited 1: database inconsistent or missing tables" in result.stderr
+    assert "raw files for 2026-10-23 were pushed before the build (D77)" in result.stderr
+    assert "::error::etfh qa exited 1" in result.stdout
     tracked = _git("ls-tree", "-r", "--name-only", "main", cwd=sandbox.origin).splitlines()
     assert f"raw/synthetic/SYNA/{_DAY}/20261023T120000Z.csv" in tracked
     assert sandbox.summary.read_text(encoding="utf-8").endswith("**Exit status:** 3\n")

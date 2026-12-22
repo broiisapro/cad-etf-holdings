@@ -15,6 +15,11 @@ values (verified 2026-10-23), so the static factsheet is used instead. The page
 is fetched conditionally; an unchanged factsheet produces a 304 and no new raw
 file. The factsheet's stated date is extracted from its text and stored as the
 raw file's as-of hint.
+
+A response that is not a factsheet with a stated date and at least one usable
+figure (for example the blank template BMO briefly served for a fund) is a
+:class:`CollectError` and is never written to the raw store: storing it would
+leave an unparseable file in the store and make every later build fail QA.
 """
 
 from __future__ import annotations
@@ -29,7 +34,7 @@ import pdfplumber
 
 from etfh.collect.registry import CollectError
 from etfh.http import HTTPRetryError, PoliteClient
-from etfh.parse.bmo_metrics import date_from_text
+from etfh.parse.bmo_metrics import metrics_from_text
 from etfh.registry import Fund, Source, load_sources
 from etfh.storage import RawStore
 from etfh.types import RawFile
@@ -99,7 +104,7 @@ class BmoMetricsCollector:
                 fund,
                 f"expected a PDF from {url}, got content-type {content_type!r}",
             )
-        as_of_hint = _pdf_date(response.content)
+        as_of_hint = _factsheet_as_of(response.content, fund, url)
         raw = store.write(
             response.content,
             source_id=source.id,
@@ -125,14 +130,24 @@ class BmoMetricsCollector:
         return sources[self.source_id]
 
 
-def _pdf_date(content: bytes) -> date | None:
-    """The factsheet's stated date, or ``None`` when the PDF cannot be read."""
+def _factsheet_as_of(content: bytes, fund: Fund, url: str) -> date:
+    """The factsheet's stated date; a placeholder or unreadable PDF is an error.
+
+    The factsheet parser already treats a document with no stated date or no
+    usable figures as unusable. Checking it here, before :meth:`RawStore.write`,
+    keeps a blank template served by the issuer out of the raw store; the next
+    run can then fetch the real document without poisoning the build.
+    """
     try:
         with pdfplumber.open(io.BytesIO(content)) as pdf:
-            text = "\n".join(page.extract_text() or "" for page in pdf.pages[:1])
-    except Exception:
-        return None
-    return date_from_text(text)
+            text = "\n".join(page.extract_text() or "" for page in pdf.pages)
+        return metrics_from_text(text)[0]
+    except Exception as exc:
+        raise CollectError(
+            _SOURCE_ID,
+            fund,
+            f"unusable factsheet PDF from {url}: {exc}",
+        ) from exc
 
 
 def _conditional_headers(

@@ -76,8 +76,12 @@ rows go to ``qa_events`` under the metrics source id, so the QA report and as-of
 analytics can tell them apart from the holdings findings of the same raw file by
 joining the ``sources`` table. A file whose metrics parser raises, or whose rows
 name a source or fund missing from the config, is reported as an error against
-the raw file's own source and produces no metrics rows; there is no version to
-exclude because there is no trustworthy date.
+the raw file's own source and produces no metrics rows. A ``fund_metrics``
+source's unparseable raw file is still recorded as an excluded file version on
+the fallback date its QA event carries, so every stored raw input is accounted
+for (the raw file stays in the store and QA lists it as excluded rather than
+inconsistent); for a holdings source the metrics finding has no version of its
+own, because the holdings version belongs to the holdings path.
 """
 
 from __future__ import annotations
@@ -777,8 +781,10 @@ def _collect_metrics(
 
     Returns the metrics records for this file plus the ``qa_events`` rows the
     parsing and validation produced. A parser error, an unknown metrics source
-    or an unknown fund is an error event and produces no rows: there is no
-    trustworthy as-of date to attach a version to (see the module docstring).
+    or an unknown fund is an error event and produces no metrics rows: there is
+    no trustworthy as-of date to attach rows to (see the module docstring). An
+    errored ``fund_metrics`` raw file still gets an excluded version record keyed
+    on its fallback date, so its ``metrics_parse_error`` is accounted for.
     """
     records: list[_MetricsRecord] = []
     events: list[dict[str, Any]] = []
@@ -809,6 +815,24 @@ def _collect_metrics(
                     excluded=True,
                 )
             )
+            raw_source = sources.get(raw.source_id)
+            if raw_source is not None and raw_source.kind is SourceKind.fund_metrics:
+                # A metrics-only raw file is still an input of the store: account
+                # for it as an excluded version on the fallback date its QA event
+                # already carries, so it stays visible in the QA report without
+                # leaving the database inconsistent forever (issue #212).
+                records.append(
+                    _MetricsRecord(
+                        raw=raw,
+                        source_id=raw.source_id,
+                        fund_ticker=raw.fund_ticker,
+                        as_of_date=_fallback_as_of(raw),
+                        known_at=raw.fetched_at,
+                        path=str(raw.path),
+                        frame=pl.DataFrame(),
+                        excluded=True,
+                    )
+                )
             continue
         parsed = cache.parsed[cache_key]
         for raw_source_id in sorted(parsed.frame["source_id"].unique().to_list()):
