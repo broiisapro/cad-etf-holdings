@@ -18,6 +18,7 @@ __all__ = [
     "format_count",
     "format_known_by",
     "format_percent",
+    "format_signed_count",
     "format_signed_money",
     "format_signed_percent",
     "format_week_range",
@@ -51,6 +52,15 @@ def format_signed_percent(value: float | None) -> str:
     if cleaned == 0:
         return "0.00%"
     return f"{cleaned * 100:+,.2f}%"
+
+
+def format_signed_count(value: int) -> str:
+    """An integer change with an explicit sign: ``3`` → ``+3``, ``0`` → ``0``."""
+    if value > 0:
+        return f"+{value:,}"
+    if value < 0:
+        return f"-{abs(value):,}"
+    return "0"
 
 
 def format_signed_money(value: float | None) -> str:

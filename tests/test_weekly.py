@@ -269,7 +269,7 @@ def test_the_published_json_is_the_validated_document(tmp_path: Path) -> None:
     )
     assert result.exit_code == 0, result.output
     document = json.loads((out / "data" / f"{NEWEST_PORTFOLIO_DATE.isoformat()}.json").read_text())
-    assert document["schema_version"] == 1
+    assert document["schema_version"] == 2
     assert document["week_end"] == NEWEST_PORTFOLIO_DATE.isoformat()
     assert document["public"] is True
     assert document["demo"] is False
@@ -292,6 +292,10 @@ def test_demo_builds_the_synthetic_store_and_flags_every_document(tmp_path: Path
     )
     assert document["demo"] is True
     assert [fund["ticker"] for fund in document["funds"]] == _changes_funds(html)
+    # Schema v2: the ownership section and the inline sparklines, without scripts.
+    assert '<section id="ownership"' in html
+    assert '<svg class="sparkline" role="img" aria-label="Top-10 weight for SYNA' in html
+    assert "<script" not in html
 
 
 def test_weeks_two_skips_the_week_without_a_comparable_portfolio(

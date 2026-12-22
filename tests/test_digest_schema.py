@@ -92,7 +92,7 @@ def test_an_unknown_nested_key_fails(document: dict) -> None:
 
 
 MUTATIONS: list[tuple[str, Mutator, str]] = [
-    ("schema version", lambda doc: doc.update({"schema_version": 2}), "schema_version"),
+    ("schema version", lambda doc: doc.update({"schema_version": 3}), "schema_version"),
     ("schema version type", lambda doc: doc.update({"schema_version": 1.0}), "schema_version"),
     (
         "week_start not a week earlier",
@@ -325,3 +325,116 @@ def test_the_week_must_be_seven_days() -> None:
         match=r"week_start: expected 2026-10-23 \(week_end minus 7 days\), got 2026-10-16",
     ):
         validate_digest(doc)
+
+
+def _as_v1(doc: dict) -> dict:
+    """The same week as a version 1 producer would have written it."""
+    old = copy.deepcopy(doc)
+    old["schema_version"] = 1
+    del old["ownership"]
+    for entry in old["funds"]:
+        del entry["trend"]
+    return old
+
+
+def test_a_version_1_document_is_still_valid(document: dict) -> None:
+    validate_digest(_as_v1(document))
+
+
+def test_a_version_1_document_may_not_carry_version_2_keys(document: dict) -> None:
+    old = _as_v1(document)
+    old["ownership"] = document["ownership"]
+    _assert_invalid(old, "unexpected key 'ownership'")
+    old = _as_v1(document)
+    old["funds"][0]["trend"] = document["funds"][0]["trend"]
+    _assert_invalid(old, "funds[0]: unexpected key 'trend'")
+
+
+def _row(doc: dict) -> dict:
+    return doc["ownership"]["securities"][0]
+
+
+def _point(doc: dict) -> dict:
+    return doc["funds"][0]["trend"][-1]
+
+
+V2_MUTATIONS: list[tuple[str, Mutator, str]] = [
+    ("no ownership", lambda doc: doc.pop("ownership"), "missing key 'ownership'"),
+    ("no trend", lambda doc: doc["funds"][0].pop("trend"), "missing key 'trend'"),
+    (
+        "extra ownership key",
+        lambda doc: _row(doc).update({"weight": 0.1}),
+        "ownership.securities[0]: unexpected key 'weight'",
+    ),
+    (
+        "wrong delta",
+        lambda doc: _row(doc).update({"delta": 9}),
+        "ownership.securities[0].delta",
+    ),
+    (
+        "more holders than funds",
+        lambda doc: _row(doc).update({"n_funds_end": 4, "delta": 4 - _row(doc)["n_funds_start"]}),
+        "ownership.securities[0].n_funds_end",
+    ),
+    (
+        "rows out of order",
+        lambda doc: doc["ownership"]["securities"].reverse(),
+        "ownership.securities",
+    ),
+    (
+        "duplicate security",
+        lambda doc: doc["ownership"]["securities"].insert(1, dict(_row(doc))),
+        "ownership.securities[1]: duplicate security_id",
+    ),
+    (
+        "empty trend",
+        lambda doc: doc["funds"][0]["trend"].clear(),
+        "funds[0].trend: expected 1 to 8 weekly points",
+    ),
+    (
+        "trend ends on another week",
+        lambda doc: _point(doc).update({"week_end": "2026-10-23"}),
+        "funds[0].trend",
+    ),
+    (
+        "trend disagrees on concentration",
+        lambda doc: _point(doc).update({"top10_weight": 0.123456}),
+        "funds[0].trend[-1].top10_weight",
+    ),
+    (
+        "trend disagrees on turnover",
+        lambda doc: _point(doc).update({"turnover": 0.999999}),
+        "funds[0].trend[-1].turnover",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("description", "mutate", "expected"),
+    V2_MUTATIONS,
+    ids=[mutation[0] for mutation in V2_MUTATIONS],
+)
+def test_a_mutated_version_2_section_fails_with_a_precise_message(
+    document: dict, description: str, mutate: Mutator, expected: str
+) -> None:
+    mutated = copy.deepcopy(document)
+    mutate(mutated)
+    with pytest.raises(ValueError) as error:
+        validate_digest(mutated)
+    assert expected in str(error.value), f"{description}: {error.value}"
+
+
+@pytest.mark.parametrize("field", ["security_id", "security_name"])
+def test_a_counts_only_ownership_row_may_not_name_the_security(field: str) -> None:
+    doc = _build(public=True)
+    row = _row(doc)
+    row.update({"securities_disclosed": False, "security_id": None, "security_name": None})
+    row[field] = "Leaked"
+    _assert_invalid(doc, f"ownership.securities[0].{field}: must be null")
+
+
+def test_an_internal_document_may_not_hide_an_ownership_row(document: dict) -> None:
+    _row(document).update(
+        {"securities_disclosed": False, "security_id": None, "security_name": None}
+    )
+    _assert_invalid(document, "ownership.securities[0].securities_disclosed: must be true")
