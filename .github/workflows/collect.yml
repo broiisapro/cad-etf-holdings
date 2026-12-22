@@ -87,13 +87,17 @@ jobs:
         # ops/actions_collect.sh commits the new raw files with the human's
         # identity through `git -c` (D81). It pushes the daily files before the
         # time-boxed quarterly pass and everything before the build, so neither
-        # a timeout nor a QA failure loses collected files.
+        # a timeout nor a QA failure loses collected files. It also reports
+        # how current each daily source is; the token and run link let it keep
+        # one tracking issue per stale source.
         env:
           COLLECT_DATE: ${{ inputs.date }}
           ETFH_USER_AGENT: ${{ vars.ETFH_USER_AGENT }}
           ETFH_GIT_NAME: ${{ vars.ETFH_GIT_NAME }}
           ETFH_GIT_EMAIL: ${{ vars.ETFH_GIT_EMAIL }}
           OPENFIGI_API_KEY: ${{ secrets.OPENFIGI_API_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+          ETFH_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: ops/actions_collect.sh data "$COLLECT_DATE"
 
       - name: Upload derived aggregates

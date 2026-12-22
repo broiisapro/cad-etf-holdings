@@ -7,7 +7,8 @@
 #
 # Same order and budgets as ops/actions_collect.sh (ops/collect_budget.sh):
 # daily holdings files, daily fund metrics (NAV, shares outstanding, AUM), the
-# quarterly disclosures that are due, then the build and QA. The last check
+# quarterly disclosures that are due, a freshness report per daily source
+# (`etfh sources --health`), then the build and QA. The last check
 # dates are kept in <repo>/.etfh/quarterly_checks.json. Loads
 # <repo>/.env when present so launchd (which starts with a minimal
 # environment) sees ETFH_USER_AGENT and the optional OPENFIGI_API_KEY. Values
@@ -68,6 +69,10 @@ if [ "$QUARTERLY_MINUTES" -gt 0 ]; then
 else
     echo "etfh: quarterly pass skipped: $((SECONDS / 60)) min already elapsed"
 fi
+
+uv run etfh sources --health --raw "$REPO/raw" --date today || {
+    echo "etfh: warning: source health report exited $?; continuing to the build" >&2
+}
 
 BUILD_ARGS=(--raw "$REPO/raw" --out "$REPO/build")
 if [ "${ETFH_OPENFIGI:-0}" = "1" ]; then
