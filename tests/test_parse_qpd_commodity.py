@@ -89,3 +89,21 @@ def test_bullion_table_notes_every_metal_line_as_evidence(tmp_path: Path) -> Non
 def test_bullion_spellings_are_commodities(tmp_path: Path, name: str) -> None:
     parsed = _parse_table(tmp_path, [(name, "99.00")], total="99.00")
     assert parsed.frame["asset_class"].to_list() == ["commodity"]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Northgate Silver Trust",
+        "Northgate Gold Bullion Fund",
+        "Silver Bullion Trust",
+        "Meridian Precious Metals Corp.",
+        "Gold Bar Resources Inc.",
+        "Cedarline Gold MiniShares Trust",
+        "Gold",
+    ],
+)
+def test_securities_named_after_metals_stay_securities(tmp_path: Path, name: str) -> None:
+    parsed = _parse_table(tmp_path, [(name, "99.00")], total="99.00")
+    assert parsed.frame["asset_class"].to_list() == ["equity"]
+    assert _commodity_notes(parsed) == []
