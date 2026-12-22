@@ -29,6 +29,11 @@ too. Such a list sums to 100% minus those lines, so the rule carries each
 printed line the list leaves out into the frame: the file then ties exactly to
 the total the document states. A numbered "top N holdings" table is a selection
 and never gets the lines.
+
+A holding that is physical bullion ("Gold Bars", "Silver Bullion (1,250 oz)")
+is classed ``commodity``, and the file records the same ``commodity_quantity=``
+note as a daily commodity feed, listing those holdings as printed. QA then
+reports the lines as physical commodities, not as unmatched securities (D82).
 """
 
 from __future__ import annotations
@@ -122,6 +127,22 @@ _MONTHS = {
     "decembre": 12,
 }
 _DATE_TOKEN = r"\d{1,2}\s+\w+\s+\d{4}|\w+\s+\d{1,2},?\s+\d{4}|\d{4}-\d{2}-\d{2}"
+
+# The whole name has to be a metal together with a sign that the metal itself is
+# held: "physical", a bar or bullion form, or a weight. Companies, trusts and
+# funds named after a metal ("... Silver Trust") therefore stay securities.
+_WEIGHT_UNIT = r"(?:(?:troy\s+)?(?:oz\.?|ounces?)|grams?|g|kilograms?|kilos?|kg)"
+_METAL_WEIGHT = rf"\d[\d,. ]*\s*{_WEIGHT_UNIT}"
+_BULLION_NAME = re.compile(
+    r"(?P<physical>(?:physical|allocated|unallocated)\s+)?"
+    rf"(?P<lead>{_METAL_WEIGHT}\s+(?:of\s+)?)?"
+    r"(?:gold|silver|platinum|palladium)"
+    r"(?P<form>\s+(?:bullion|bars?|ingots?))?"
+    rf"(?P<tail>\s*[,:\u2013\u2014-]?\s*"
+    rf"(?:\(\s*(?:{_METAL_WEIGHT}|{_WEIGHT_UNIT})\s*\)|{_METAL_WEIGHT}))?",
+    re.IGNORECASE,
+)
+_NOTE_MARKS = re.compile(r"(?:\s*(?:\*|\u2020|\u2021|\(\d{1,2}\)|[\u00b9\u00b2\u00b3]))+$")
 
 
 class QpdPdfError(ValueError):
@@ -639,7 +660,14 @@ def _sector_candidate(text: str) -> bool:
     return bool(re.fullmatch(r"[A-Za-z][A-Za-z &'()/.,-]*", text))
 
 
+def _is_bullion(name: str) -> bool:
+    match = _BULLION_NAME.fullmatch(_NOTE_MARKS.sub("", name))
+    return match is not None and any(match.group("physical", "lead", "form", "tail"))
+
+
 def _asset_class(name: str) -> str:
+    if _is_bullion(name):
+        return "commodity"
     lowered = name.lower()
     if re.match(r"^cash\b", lowered):
         return "cash"
@@ -1329,6 +1357,9 @@ class QpdPdfParser:
             rendered = ",".join(f"{value:g}" for value in overweight)
             notes.append(f"weight_capped_percent={rendered}")
         notes.append("partial_list=true")
+        bullion = [name for name, kind in zip(names, classes, strict=True) if kind == "commodity"]
+        if bullion:
+            notes.append(f"commodity_quantity={'; '.join(bullion)}")
         if stated_total is not None and not omit_stated_total:
             stated_total_fraction = stated_total / 100.0
             notes.append(f"stated_total_fraction={stated_total_fraction:.10g}")
