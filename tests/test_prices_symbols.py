@@ -29,8 +29,13 @@ def _write_cache_entry(
     mic: str | None = None,
     exch_code: str | None = None,
     ambiguous: bool = False,
+    listings: list[dict[str, Any]] | None = None,
 ) -> Path:
-    """Write one cache file the way ``FigiLookup._write_cache`` does."""
+    """Write one cache file the way ``FigiLookup._write_cache`` does.
+
+    ``listings`` is omitted from the payload unless given, so the default keeps
+    producing the pre-#214 cache format.
+    """
     cache_dir.mkdir(parents=True, exist_ok=True)
     safe = re.sub(
         r"[^A-Za-z0-9._-]+",
@@ -41,21 +46,54 @@ def _write_cache_entry(
         "|".join((id_type, value, mic or "", exch_code or "")).encode()
     ).hexdigest()[:12]
     path = cache_dir / f"{safe}-{digest}.json"
-    path.write_text(
-        json.dumps(
-            {
-                "id_type": id_type,
-                "value": value,
-                "mic": mic,
-                "exch_code": exch_code,
-                "composite_figi": composite,
-                "ambiguous": ambiguous,
-            },
-            sort_keys=True,
-        ),
-        encoding="utf-8",
-    )
+    payload: dict[str, Any] = {
+        "id_type": id_type,
+        "value": value,
+        "mic": mic,
+        "exch_code": exch_code,
+        "composite_figi": composite,
+        "ambiguous": ambiguous,
+    }
+    if listings is not None:
+        payload["listings"] = listings
+    path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
     return path
+
+
+def _listing(
+    ticker: str | None,
+    exch_code: str | None,
+    composite: str | None,
+) -> dict[str, Any]:
+    return {
+        "ticker": ticker,
+        "exch_code": exch_code,
+        "composite_figi": composite,
+        "market_sector": "Equity",
+        "security_type": "Common Stock",
+    }
+
+
+def _cross_listed_us_security(
+    cache_dir: Path,
+    isin: str,
+    ticker: str,
+    *,
+    us_exch_code: str = "US",
+    us_ticker: str | None = None,
+) -> None:
+    """A Canadian ISIN whose cached answer lists a US and a Canadian venue."""
+    _write_cache_entry(
+        cache_dir,
+        "ID_ISIN",
+        isin,
+        "BBG000CA0001",
+        listings=[
+            _listing(us_ticker if us_ticker is not None else ticker, us_exch_code, "BBG000US0001"),
+            _listing(ticker, "CN", "BBG000CA0001"),
+            _listing(ticker, "CT", "BBG000CA0001"),
+        ],
+    )
 
 
 def _us_security(cache_dir: Path, isin: str, composite: str, ticker: str) -> None:
@@ -221,6 +259,227 @@ def test_cached_figi_resolver_reads_the_cache_once_per_resolver(tmp_path: Path) 
     _us_security(cache, "US5949181045", "BBG000BPH459", "MSFT")
     assert resolve("ISIN:US5949181045", None, None) is None
     assert cached_figi_resolver(cache)("ISIN:US5949181045", None, None) == "MSFT"
+
+
+def test_cached_figi_resolver_maps_a_cross_listed_isin_to_its_us_listing(
+    tmp_path: Path,
+) -> None:
+    cache = tmp_path / "openfigi"
+    _cross_listed_us_security(cache, "CA600000AA15", "NWM")
+    resolve = cached_figi_resolver(cache)
+
+    assert resolve("ISIN:CA600000AA15", None, None) == "NWM"
+    assert resolve.ambiguous_count == 0
+
+
+@pytest.mark.parametrize(
+    "us_exch_code",
+    ["US", "UN", "UW", "UQ", "UP", "XNYS", "XNAS", "ARCX", "BATS", "NYSE", "NASDAQ GS"],
+)
+def test_cached_figi_resolver_accepts_a_us_listing_venue(tmp_path: Path, us_exch_code: str) -> None:
+    """``exchCode`` "US" or any venue that maps to a US MIC is a US listing."""
+    cache = tmp_path / "openfigi"
+    _cross_listed_us_security(cache, "CA600000AA15", "NWM", us_exch_code=us_exch_code)
+    resolve = cached_figi_resolver(cache)
+
+    assert resolve("ISIN:CA600000AA15", None, None) == "NWM"
+    assert resolve.ambiguous_count == 0
+
+
+def test_cached_figi_resolver_refuses_several_us_listings_and_counts_them(
+    tmp_path: Path,
+) -> None:
+    """Two US listings are ambiguous even when they print the same ticker."""
+    cache = tmp_path / "openfigi"
+    _write_cache_entry(
+        cache,
+        "ID_ISIN",
+        "CA600000AA15",
+        "BBG000CA0001",
+        listings=[
+            _listing("NWM", "UN", "BBG000US0001"),
+            _listing("NWM", "UW", "BBG000US0002"),
+            _listing("NWM", "CT", "BBG000CA0001"),
+        ],
+    )
+    resolve = cached_figi_resolver(cache)
+
+    assert resolve("ISIN:CA600000AA15", None, None) is None
+    assert resolve.ambiguous_count == 1
+    assert resolve("ISIN:CA600000AA15", None, None) is None
+    assert resolve.ambiguous_count == 2
+    assert resolve(None, "NWM", "XNAS") == "NWM"
+    assert resolve.ambiguous_count == 2
+
+
+def test_cached_figi_resolver_ignores_canadian_only_listing_rows(tmp_path: Path) -> None:
+    cache = tmp_path / "openfigi"
+    _write_cache_entry(
+        cache,
+        "ID_ISIN",
+        "CA600000AA15",
+        "BBG000CA0001",
+        listings=[
+            _listing("NWM", "CN", "BBG000CA0001"),
+            _listing("NWM", "CT", "BBG000CA0001"),
+        ],
+    )
+    resolve = cached_figi_resolver(cache)
+
+    assert resolve("ISIN:CA600000AA15", None, None) is None
+    assert resolve.ambiguous_count == 0
+
+
+@pytest.mark.parametrize("listed_ticker", ["FGH/A", "FGH.A", "fgh/a"])
+def test_cached_figi_resolver_formats_class_shares_from_a_listing(
+    tmp_path: Path, listed_ticker: str
+) -> None:
+    cache = tmp_path / "openfigi"
+    _cross_listed_us_security(cache, "CA600000AA15", listed_ticker)
+    resolve = cached_figi_resolver(cache)
+
+    assert resolve("ISIN:CA600000AA15", None, None) == "FGH-A"
+
+
+def test_cached_figi_resolver_maps_a_figi_id_through_its_listing_rows(tmp_path: Path) -> None:
+    cache = tmp_path / "openfigi"
+    _cross_listed_us_security(cache, "CA600000AA15", "NWM")
+    resolve = cached_figi_resolver(cache)
+
+    assert resolve("FIGI:BBG000CA0001", None, None) == "NWM"
+
+
+def test_cached_figi_resolver_merges_venue_filtered_listing_entries(tmp_path: Path) -> None:
+    """No unfiltered ISIN entry: ``listings_for`` merges the cached venues."""
+    cache = tmp_path / "openfigi"
+    _write_cache_entry(
+        cache,
+        "ID_ISIN",
+        "CA600000AA15",
+        "BBG000CA0001",
+        mic="XTSE",
+        listings=[_listing("NWM", "CT", "BBG000CA0001")],
+    )
+    _write_cache_entry(
+        cache,
+        "ID_ISIN",
+        "CA600000AA15",
+        "BBG000US0001",
+        mic="XNYS",
+        listings=[_listing("NWM", "UN", "BBG000US0001")],
+    )
+    resolve = cached_figi_resolver(cache)
+
+    assert resolve("ISIN:CA600000AA15", None, None) == "NWM"
+
+
+def test_cached_figi_resolver_falls_back_to_legacy_tickers_without_us_listings(
+    tmp_path: Path,
+) -> None:
+    cache = tmp_path / "openfigi"
+    _write_cache_entry(
+        cache,
+        "ID_ISIN",
+        "CA600000AA15",
+        "BBG000CA0001",
+        listings=[_listing("NWM", "CT", "BBG000CA0001")],
+    )
+    _write_cache_entry(cache, "TICKER", "NWM", "BBG000CA0001", exch_code="US")
+    resolve = cached_figi_resolver(cache)
+
+    assert resolve("ISIN:CA600000AA15", None, None) == "NWM"
+
+
+def test_cached_figi_resolver_skips_malformed_listing_rows(tmp_path: Path) -> None:
+    cache = tmp_path / "openfigi"
+    _write_cache_entry(
+        cache,
+        "ID_ISIN",
+        "CA600000AA15",
+        "BBG000CA0001",
+        listings=[
+            {"ticker": "NWM", "exch_code": "CT"},
+            "not a listing",
+            {"ticker": None, "exch_code": "UN"},
+        ],
+    )
+    resolve = cached_figi_resolver(cache)
+
+    assert resolve("ISIN:CA600000AA15", None, None) is None
+    assert resolve.ambiguous_count == 0
+
+
+def test_cached_figi_resolver_maps_a_tsx_ticker_to_its_us_listing(tmp_path: Path) -> None:
+    """A TSX-listed ticker row reaches its US cross-listing through ``TICKER``."""
+    cache = tmp_path / "openfigi"
+    _write_cache_entry(
+        cache,
+        "TICKER",
+        "NWM",
+        "BBG000CA0001",
+        mic="XTSE",
+        listings=[
+            _listing("NWM", "UN", "BBG000US0001"),
+            _listing("NWM", "CT", "BBG000CA0001"),
+        ],
+    )
+    resolve = cached_figi_resolver(cache)
+
+    assert resolve("TKR:XTSE:NWM", None, None) == "NWM"
+    assert resolve(None, "NWM", "TSX") == "NWM"
+    assert resolve.ambiguous_count == 0
+
+
+def test_cached_figi_resolver_merges_venue_filtered_ticker_listing_entries(tmp_path: Path) -> None:
+    cache = tmp_path / "openfigi"
+    _write_cache_entry(
+        cache,
+        "TICKER",
+        "NWM",
+        "BBG000CA0001",
+        mic="XTSE",
+        listings=[_listing("NWM", "CT", "BBG000CA0001")],
+    )
+    _write_cache_entry(
+        cache,
+        "TICKER",
+        "NWM",
+        "BBG000US0001",
+        mic="XNYS",
+        listings=[_listing("NWM", "UN", "BBG000US0001")],
+    )
+    resolve = cached_figi_resolver(cache)
+
+    assert resolve("TKR:XTSE:NWM", None, None) == "NWM"
+
+
+def test_cached_figi_resolver_refuses_ambiguous_us_ticker_listings(tmp_path: Path) -> None:
+    cache = tmp_path / "openfigi"
+    _write_cache_entry(
+        cache,
+        "TICKER",
+        "NWM",
+        "BBG000CA0001",
+        mic="XTSE",
+        listings=[
+            _listing("NWM", "UN", "BBG000US0001"),
+            _listing("NWM", "UW", "BBG000US0002"),
+            _listing("NWM", "CT", "BBG000CA0001"),
+        ],
+    )
+    resolve = cached_figi_resolver(cache)
+
+    assert resolve("TKR:XTSE:NWM", None, None) is None
+    assert resolve.ambiguous_count == 1
+
+
+def test_cached_figi_resolver_does_not_create_a_missing_cache_dir(tmp_path: Path) -> None:
+    cache = tmp_path / "missing"
+    resolve = cached_figi_resolver(cache)
+
+    assert resolve("ISIN:CA600000AA15", None, None) is None
+    assert resolve.ambiguous_count == 0
+    assert not cache.exists()
 
 
 class _ExplodingClient:

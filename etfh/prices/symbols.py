@@ -8,19 +8,21 @@ simply left out of a price request.
 Issuers that identify holdings by ISIN or composite FIGI (BMO, Purpose) carry
 no ticker at all, so :func:`symbol_for` alone cannot price them. The optional
 :func:`cached_figi_resolver` adds the offline fallback D90a allows: it reads the
-OpenFIGI cache the build already wrote (D47/D55) and resolves the ticker of a US
-listing of the same security. It never contacts the network and never writes to
-the cache — a missing or unreadable cache simply leaves the row unresolved.
+OpenFIGI cache the build already wrote (D47/D55), including the per-listing rows
+of each answer, and resolves the ticker of a US listing of the same security
+(including Canadian securities cross-listed on a US exchange). It never
+contacts the network and never writes to the cache — a missing or unreadable
+cache simply leaves the row unresolved.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from etfh.secmaster.identifiers import normalize_exchange, normalize_ticker
+from etfh.secmaster.openfigi import FigiLookup, Listing
 
 __all__ = ["cached_figi_resolver", "symbol_for"]
 
@@ -90,47 +92,68 @@ def symbol_for(
     return ticker.replace(".", "-")
 
 
-def cached_figi_resolver(
-    cache_dir: Path,
-) -> Callable[[str | None, str | None, str | None], str | None]:
+def cached_figi_resolver(cache_dir: Path) -> _CachedFigiResolver:
     """Build a symbol resolver that falls back to the cached OpenFIGI mappings.
 
     The returned callable first tries :func:`symbol_for`; when that returns
-    ``None`` and the security id is ``ISIN:``, ``CUSIP:`` or ``FIGI:``, it reads
-    the JSON cache written by :class:`etfh.secmaster.openfigi.FigiLookup`
-    (``id_type``/``value``/``mic``/``exch_code``/``composite_figi``/``ambiguous``
-    files, read-only) and returns the ticker of the security's US listing.
+    ``None`` it reads the JSON cache written by
+    :class:`etfh.secmaster.openfigi.FigiLookup` (read-only) and returns the
+    ticker of the security's US listing: by ``ISIN:``/``CUSIP:``/``FIGI:``
+    security id, or for a non-US ticker row (``TKR:<MIC>:<TICKER>`` or ticker
+    plus exchange) through the cached ``TICKER`` entries.
 
-    The cache is keyed by identifier, so the fallback is a two-step lookup: the
-    security id's cached composite FIGI, then a cached ``TICKER`` entry for that
-    same composite that names a US venue (``exchCode`` ``US`` or a venue that
-    maps to a US MIC). A composite with more than one US ticker is ambiguous and
-    resolves to ``None``. Tickers come back in Tiingo form (``BRK/B`` and
-    ``BRK.B`` → ``BRK-B``).
+    The primary evidence is the per-listing rows of each cached answer, exposed
+    by :meth:`etfh.secmaster.openfigi.FigiLookup.listings_for`: exactly one
+    listing on a US venue (``exchCode`` ``US`` or a venue that maps to a US MIC)
+    yields its ticker in Tiingo form (``BRK/B`` and ``BRK.B`` → ``BRK-B``);
+    several US listings are ambiguous and resolve to ``None``. The same rows
+    answer a non-US ticker row (``TKR:<MIC>:<TICKER>`` or ticker + exchange)
+    through cached ``TICKER`` entries, which is how a TSX-listed security that
+    also trades in the US gets a symbol. A composite with no US listing falls
+    back to the pre-#214 two-step cache (the security id's cached composite
+    FIGI, then a cached ``TICKER`` entry for that composite), so old cache files
+    stay usable.
 
     The cache index and every answer are kept in memory for the lifetime of the
     resolver, so a run reads the cache once. A missing directory, an unreadable
     file or a cache entry that does not match the documented shape is ignored:
     without usable evidence the resolver behaves exactly like :func:`symbol_for`.
+    Ambiguous US listings return ``None`` and increment
+    :attr:`_CachedFigiResolver.ambiguous_count` (once per resolved call, like the
+    other resolution counters in the event study).
     """
 
-    cache = _FigiCache(Path(cache_dir))
-    answers: dict[tuple[str | None, str | None, str | None], str | None] = {}
+    return _CachedFigiResolver(_FigiCache(Path(cache_dir)))
 
-    def resolve(
+
+class _CachedFigiResolver:
+    """Callable symbol resolver over one read-only OpenFIGI cache snapshot."""
+
+    def __init__(self, cache: _FigiCache) -> None:
+        self._cache = cache
+        self._answers: dict[tuple[str | None, str | None, str | None], tuple[str | None, bool]] = {}
+        #: Calls where the cached evidence had several US listings.
+        self.ambiguous_count = 0
+
+    def __call__(
+        self,
         security_id: str | None,
         security_ticker: str | None,
         exchange: str | None,
     ) -> str | None:
         key = (security_id, security_ticker, exchange)
-        if key not in answers:
+        answer = self._answers.get(key)
+        if answer is None:
             symbol = symbol_for(security_id, security_ticker, exchange)
-            if symbol is None:
-                symbol = cache.symbol_for_security_id(security_id)
-            answers[key] = symbol
-        return answers[key]
-
-    return resolve
+            if symbol is not None:
+                answer = (symbol, False)
+            else:
+                answer = self._cache.symbol_for_security_id(security_id, security_ticker, exchange)
+            self._answers[key] = answer
+        symbol, ambiguous = answer
+        if ambiguous:
+            self.ambiguous_count += 1
+        return symbol
 
 
 class _FigiCache:
@@ -141,65 +164,159 @@ class _FigiCache:
         self._loaded = False
         #: ``(id_type, value)`` → composite FIGI, for the non-ticker lookups.
         self._composites: dict[tuple[str, str], str] = {}
-        #: composite FIGI → the US tickers cached for it.
+        #: composite FIGI → the US tickers cached for it (old cache format).
         self._tickers: dict[str, set[str]] = {}
+        #: ``(id_type, value)`` → listings read through ``listings_for``.
+        self._listings: dict[tuple[str, str], tuple[Listing, ...]] = {}
+        #: chosen composite FIGI → listings of its cached answer.
+        self._listings_by_composite: dict[str, tuple[Listing, ...]] = {}
 
-    def symbol_for_security_id(self, security_id: str | None) -> str | None:
-        """The US ticker cached for one security id, or ``None``."""
-        if security_id is None:
-            return None
-        composite: str | None
-        if security_id.startswith(_FIGI_PREFIX):
-            composite = security_id[len(_FIGI_PREFIX) :].strip().upper() or None
-        else:
-            composite = None
+    def symbol_for_security_id(
+        self,
+        security_id: str | None,
+        security_ticker: str | None = None,
+        exchange: str | None = None,
+    ) -> tuple[str | None, bool]:
+        """The US ticker cached for one security row, or ``None``.
+
+        Returns ``(symbol, ambiguous)``; ``ambiguous`` is true when several US
+        listings (or several distinct US tickers) match the same security.
+        """
+        del exchange  # the cached rows carry the venue, not the row label
+        if security_id is not None:
+            if security_id.startswith(_FIGI_PREFIX):
+                composite = security_id[len(_FIGI_PREFIX) :].strip().upper() or None
+                if composite is None:
+                    return None, False
+                self._load()
+                listings = self._listings_by_composite.get(composite)
+                if listings:
+                    symbol, ambiguous = _symbol_from_listings(listings)
+                    if symbol is not None or ambiguous:
+                        return symbol, ambiguous
+                return self._legacy_ticker(composite)
             for prefix, id_type in _CACHE_ID_TYPES:
-                if security_id.startswith(prefix):
-                    value = security_id[len(prefix) :].strip().upper()
-                    composite = self._composite(id_type, value) if value else None
-                    break
-        if composite is None:
-            return None
-        return self._ticker(composite)
-
-    def _composite(self, id_type: str, value: str) -> str | None:
+                if not security_id.startswith(prefix):
+                    continue
+                value = security_id[len(prefix) :].strip().upper()
+                if not value:
+                    return None, False
+                self._load()
+                listings = self._listings.get((id_type, value))
+                if listings:
+                    symbol, ambiguous = _symbol_from_listings(listings)
+                    if symbol is not None or ambiguous:
+                        return symbol, ambiguous
+                composite = self._composites.get((id_type, value))
+                if composite is None:
+                    return None, False
+                return self._legacy_ticker(composite)
+        ticker = _ticker_from_row(security_id, security_ticker)
+        if ticker is None:
+            return None, False
         self._load()
-        return self._composites.get((id_type, value))
+        listings = self._listings.get(("TICKER", ticker))
+        if not listings:
+            return None, False
+        return _symbol_from_listings(listings)
 
-    def _ticker(self, composite: str) -> str | None:
-        self._load()
+    def _legacy_ticker(self, composite: str) -> tuple[str | None, bool]:
         tickers = self._tickers.get(composite)
-        if not tickers or len(tickers) > 1:
-            return None
-        return next(iter(tickers))
+        if not tickers:
+            return None, False
+        if len(tickers) > 1:
+            return None, True
+        return next(iter(tickers)), False
 
     def _load(self) -> None:
         """Index every cache file once; unreadable or odd files are skipped."""
         if self._loaded:
             return
         self._loaded = True
+        if not self.cache_dir.is_dir():
+            return
+        lookup = FigiLookup(self.cache_dir)
+        unfiltered_found: set[tuple[str, str]] = set()
+        filtered: dict[tuple[str, str], list[Listing]] = {}
+        by_composite: dict[str, list[Listing]] = {}
         for path in sorted(self.cache_dir.glob("*.json")):
             entry = _read_entry(path)
             if entry is None:
                 continue
-            id_type, value, mic, exch_code, composite = entry
+            id_type, value, mic, exch_code, composite, has_listings = entry
             if id_type == "TICKER":
-                if composite is None or not _is_us_listing(mic, exch_code):
-                    continue
-                ticker = _tiingo_symbol(value)
-                if ticker is not None:
-                    self._tickers.setdefault(composite, set()).add(ticker)
+                if composite is not None and _is_us_listing(mic, exch_code):
+                    ticker = _tiingo_symbol(value)
+                    if ticker is not None:
+                        self._tickers.setdefault(composite, set()).add(ticker)
             elif composite is not None and value:
                 self._composites[(id_type, value)] = composite
+            if not has_listings:
+                continue
+            exact = lookup.listings_for(id_type, value, mic=mic, exch_code=exch_code)
+            if not exact:
+                continue
+            if composite is not None:
+                _extend_unique(by_composite.setdefault(composite, []), exact)
+            key = (id_type, value)
+            if mic is None and exch_code is None:
+                unfiltered_found.add(key)
+                self._listings[key] = exact
+            else:
+                _extend_unique(filtered.setdefault(key, []), exact)
+        for key, rows in filtered.items():
+            if key not in unfiltered_found:
+                self._listings[key] = tuple(rows)
+        for composite, rows in by_composite.items():
+            self._listings_by_composite[composite] = tuple(rows)
 
 
-def _read_entry(path: Path) -> tuple[str, str, str | None, str | None, str | None] | None:
-    """One cache file as ``(id_type, value, mic, exch_code, composite)``.
+def _extend_unique(target: list[Listing], rows: tuple[Listing, ...]) -> None:
+    for listing in rows:
+        if listing not in target:
+            target.append(listing)
+
+
+def _ticker_from_row(security_id: str | None, security_ticker: str | None) -> str | None:
+    """The ticker to look up in the cached ``TICKER`` entries, or ``None``."""
+    if security_id is not None and security_id.startswith(_ID_PREFIX):
+        parts = security_id.split(":", 2)
+        if len(parts) == 3:
+            ticker = normalize_ticker(parts[2])
+            if ticker is not None:
+                return ticker
+    return normalize_ticker(security_ticker)
+
+
+def _symbol_from_listings(listings: tuple[Listing, ...]) -> tuple[str | None, bool]:
+    """The single US listing's ticker, or ``(None, ambiguous)``.
+
+    A listing is US when its ``exch_code`` is OpenFIGI's US country composite
+    (``US``) or a venue that maps to a US MIC. Several US listing rows are
+    ambiguous even if they happen to print the same ticker: the resolver never
+    chooses among venues.
+    """
+    us = [listing for listing in listings if _is_us_listing(None, listing.exch_code)]
+    if len(us) > 1:
+        return None, True
+    if not us:
+        return None, False
+    ticker = us[0].ticker
+    if ticker is None:
+        return None, False
+    return _tiingo_symbol(ticker), False
+
+
+def _read_entry(
+    path: Path,
+) -> tuple[str, str, str | None, str | None, str | None, bool] | None:
+    """One cache file as ``(id_type, value, mic, exch_code, composite, listings)``.
 
     Mirrors :meth:`etfh.secmaster.openfigi.FigiLookup._read_cache`: a file that
     is not JSON, not an object, or that says ``ambiguous`` with a composite is
     not evidence. The cached key is upper-cased the way ``FigiLookup`` writes
-    it, so lookups match without case folding at every call.
+    it, so lookups match without case folding at every call. The last flag says
+    whether the payload carries usable per-listing rows (new cache format).
     """
     try:
         payload: Any = json.loads(path.read_text(encoding="utf-8"))
@@ -222,17 +339,20 @@ def _read_entry(path: Path) -> tuple[str, str, str | None, str | None, str | Non
     cleaned_exch = (
         exch_code.strip().upper() if isinstance(exch_code, str) and exch_code.strip() else None
     )
+    listings = payload.get("listings")
+    has_listings = isinstance(listings, list) and any(isinstance(item, dict) for item in listings)
     return (
         id_type.strip().upper(),
         value.strip().upper(),
         cleaned_mic,
         cleaned_exch,
         composite.strip().upper() if isinstance(composite, str) and composite.strip() else None,
+        has_listings,
     )
 
 
 def _is_us_listing(mic: str | None, exch_code: str | None) -> bool:
-    """True when a cached ticker entry names a US listing.
+    """True when a cached entry or listing names a US listing.
 
     ``exchCode`` ``US`` is OpenFIGI's US country composite; a single-venue entry
     carries either the venue code (``UN``, ``UW``, ``UP``) or the MIC itself, and
