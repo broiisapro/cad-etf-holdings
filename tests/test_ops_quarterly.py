@@ -265,13 +265,15 @@ def test_a_quarterly_source_that_is_not_due_gets_one_line_and_no_request(
         "skipped: not due source=fake_qpd fund=AAA (2026-09-30 disclosure stored)",
         "unchanged source=fake_qpd fund=BBB",
         "quarterly: 1 checked, 0 unanswered, 0 left, 1 not due",
+        "summary: source=fake_qpd attempted=1 new=0 unchanged=1 failed=0 skipped=1",
+        "summary: source=refused_qpd attempted=0 new=0 unchanged=0 failed=0 skipped=1",
     ]
     assert collector.calls == ["BBB"]
 
     # The next day the still-missing disclosure is not asked for again ...
     collector.calls.clear()
     lines = _collect(tmp_path, config, day=_DAY + timedelta(days=1))
-    assert lines[-1] == "quarterly: 0 checked, 0 unanswered, 0 left, 2 not due"
+    assert "quarterly: 0 checked, 0 unanswered, 0 left, 2 not due" in lines
     assert collector.calls == []
     # ... but more than a week later it is.
     _collect(tmp_path, config, day=_DAY + timedelta(days=8))
@@ -283,6 +285,7 @@ def test_kind_selects_the_pass_and_daily_comes_first(tmp_path: Path, collector: 
     assert _collect(tmp_path, config, "--kind", "daily") == [
         "unchanged source=fake_daily fund=AAA",
         "unchanged source=fake_daily fund=BBB",
+        "summary: source=fake_daily attempted=2 new=0 unchanged=2 failed=0 skipped=0",
     ]
     assert not check_log_path(tmp_path / "raw").exists()
     assert _collect(tmp_path, config)[:3] == [
@@ -293,6 +296,7 @@ def test_kind_selects_the_pass_and_daily_comes_first(tmp_path: Path, collector: 
     assert _collect(tmp_path, config, "--kind", "quarterly", day=_DAY + timedelta(days=8)) == [
         "unchanged source=fake_qpd fund=AAA",
         "quarterly: 1 checked, 0 unanswered, 0 left, 0 not due",
+        "summary: source=fake_qpd attempted=1 new=0 unchanged=1 failed=0 skipped=0",
     ]
 
 
@@ -308,9 +312,10 @@ def test_the_budget_stops_before_the_next_fund_and_reports_the_rest(
     config = _config(tmp_path, {ticker: "fake_qpd" for ticker in ("AAA", "BBB", "CCC", "DDD")})
     lines = _collect(tmp_path, config, "--kind", "quarterly", "--max-minutes", "1.5")
     assert collector.calls == ["AAA", "BBB"]
-    assert lines[-2:] == [
+    assert lines[-3:] == [
         "stopped: time budget of 1.5 min used up; 2 quarterly fund(s) left",
         "quarterly: 2 checked, 0 unanswered, 2 left, 0 not due",
+        "summary: source=fake_qpd attempted=2 new=0 unchanged=2 failed=0 skipped=2",
     ]
 
 
@@ -323,6 +328,8 @@ def test_the_budget_also_stops_the_daily_pass(tmp_path: Path, collector: _Collec
         "stopped: time budget of 1 min used up; 2 daily fund(s) left",
         "stopped: time budget of 1 min used up; 1 quarterly fund(s) left",
         "quarterly: 0 checked, 0 unanswered, 1 left, 0 not due",
+        "summary: source=fake_daily attempted=1 new=0 unchanged=1 failed=0 skipped=2",
+        "summary: source=fake_qpd attempted=0 new=0 unchanged=0 failed=0 skipped=1",
     ]
     assert collector.calls == ["AAA"]
 
@@ -358,7 +365,7 @@ def test_an_unanswered_check_stays_due_but_goes_to_the_back(
     }
     lines = _collect(tmp_path, config, "--max-minutes", "3")
     assert "error source=fake_qpd fund=BBB: ConnectTimeout: timed out" in lines
-    assert lines[-1] == "quarterly: 1 checked, 2 unanswered, 1 left, 0 not due"
+    assert lines[-2] == "quarterly: 1 checked, 2 unanswered, 1 left, 0 not due"
     assert collector.calls == ["AAA", "BBB", "CCC"]
 
     collector.calls.clear()
