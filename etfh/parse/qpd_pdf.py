@@ -1352,6 +1352,9 @@ class QpdPdfParser:
             rendered = ",".join(f"{value:g}" for value in overweight)
             notes.append(f"weight_capped_percent={rendered}")
         notes.append("partial_list=true")
+        bullion = [name for name, kind in zip(names, classes, strict=True) if kind == "commodity"]
+        if bullion:
+            notes.append(f"commodity_quantity={'; '.join(bullion)}")
         if stated_total is not None and not omit_stated_total:
             stated_total_fraction = stated_total / 100.0
             notes.append(f"stated_total_fraction={stated_total_fraction:.10g}")
