@@ -3,14 +3,17 @@
 The renderer consumes digests as plain JSON-ready mappings, exactly as the
 CLI and the Pages workflow hand them over. This module checks the fields the
 site actually uses, converts them into frozen dataclasses and *drops*
-security-level changes for funds that do not disclose securities (D79), so no
-later code path can render a security name, id or weight for such a fund even
-when a caller supplies a document that wrongly contains changes.
+security-level details for things that do not disclose securities (D79): change
+lines for funds without disclosure, and identifiers/names of ownership rows
+that are counts-only. No later code path can render a hidden name or id even
+when a caller supplies a document that wrongly contains one.
 
-The digest validator (``etfh.digest.validate_digest``) owns the full schema;
-the site package cannot import it while both land in the same wave, so this
-checker covers only what is rendered and raises ``ValueError`` naming the
-first problem, with the digest's position in the input sequence.
+Schema versions 1 and 2 are accepted: v1 documents have no ``ownership`` and
+no per-fund ``trend`` (the site renders them exactly as before), while v2
+documents add both. The digest validator (``etfh.digest.validate_digest``) owns
+the full schema; this checker covers only what is rendered and raises
+``ValueError`` naming the first problem, with the digest's position in the
+input sequence.
 """
 
 from __future__ import annotations
@@ -23,13 +26,16 @@ from typing import Any, NoReturn
 __all__ = [
     "Fund",
     "OverlapShift",
+    "OwnershipSecurity",
     "Quality",
     "SecurityChange",
+    "TrendPoint",
     "WeeklyDigest",
     "parse_digest",
 ]
 
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
+_SUPPORTED_SCHEMA_VERSIONS = frozenset({1, _SCHEMA_VERSION})
 _STATUSES = frozenset({"ok", "new_in_window", "no_change_data"})
 _CHANGE_TYPES = frozenset({"add", "drop", "weight_change"})
 
@@ -47,6 +53,15 @@ class SecurityChange:
 
 
 @dataclass(frozen=True)
+class TrendPoint:
+    """One week of a fund's top-10 weight and turnover trend."""
+
+    week_end: date
+    top10_weight: float
+    turnover: float
+
+
+@dataclass(frozen=True)
 class Fund:
     """One fund's row of the weekly changes table plus its security lines."""
 
@@ -61,6 +76,19 @@ class Fund:
     top10_weight_end: float | None
     flow_estimate_sum: float | None
     changes: tuple[SecurityChange, ...]
+    trend: tuple[TrendPoint, ...] = ()
+
+
+@dataclass(frozen=True)
+class OwnershipSecurity:
+    """One row of the most-widely-held list; counts only when not disclosed."""
+
+    securities_disclosed: bool
+    security_id: str | None
+    security_name: str | None
+    n_funds_start: int
+    n_funds_end: int
+    delta: int
 
 
 @dataclass(frozen=True)
@@ -94,6 +122,8 @@ class WeeklyDigest:
     funds: tuple[Fund, ...]
     overlap_shifts: tuple[OverlapShift, ...]
     quality: Quality
+    schema_version: int = _SCHEMA_VERSION
+    ownership: tuple[OwnershipSecurity, ...] | None = None
 
 
 def parse_digest(document: object, *, label: str = "digest") -> WeeklyDigest:
@@ -107,9 +137,9 @@ def parse_digest(document: object, *, label: str = "digest") -> WeeklyDigest:
     where = label
     version = root.get("schema_version")
     if isinstance(version, bool) or not isinstance(version, int):
-        _fail(f"{where}.schema_version", f"must be {_SCHEMA_VERSION}, got {version!r}")
-    if version != _SCHEMA_VERSION:
-        _fail(f"{where}.schema_version", f"must be {_SCHEMA_VERSION}, got {version!r}")
+        _fail(f"{where}.schema_version", f"must be 1 or 2, got {version!r}")
+    if version not in _SUPPORTED_SCHEMA_VERSIONS:
+        _fail(f"{where}.schema_version", f"must be 1 or 2, got {version!r}")
 
     week_start = _date(root, "week_start", where)
     week_end = _date(root, "week_end", where)
@@ -119,7 +149,7 @@ def parse_digest(document: object, *, label: str = "digest") -> WeeklyDigest:
     demo = _bool(root, "demo", where)
 
     funds = tuple(
-        _fund(entry, f"{where}.funds[{index}]")
+        _fund(entry, f"{where}.funds[{index}]", version=version)
         for index, entry in enumerate(_array(_field(root, "funds", where), f"{where}.funds"))
     )
     tickers = [fund.ticker for fund in funds]
@@ -134,6 +164,11 @@ def parse_digest(document: object, *, label: str = "digest") -> WeeklyDigest:
         )
     )
     quality = _quality(_field(root, "quality", where), f"{where}.quality")
+    ownership = (
+        _ownership(_field(root, "ownership", where), f"{where}.ownership")
+        if version == _SCHEMA_VERSION
+        else None
+    )
     return WeeklyDigest(
         week_start=week_start,
         week_end=week_end,
@@ -142,10 +177,12 @@ def parse_digest(document: object, *, label: str = "digest") -> WeeklyDigest:
         funds=tuple(sorted(funds, key=lambda fund: fund.ticker)),
         overlap_shifts=overlap_shifts,
         quality=quality,
+        schema_version=version,
+        ownership=ownership,
     )
 
 
-def _fund(entry: object, where: str) -> Fund:
+def _fund(entry: object, where: str, *, version: int) -> Fund:
     obj = _object(entry, where)
     ticker = _string(obj, "ticker", where)
     securities_disclosed = _bool(obj, "securities_disclosed", where)
@@ -160,6 +197,12 @@ def _fund(entry: object, where: str) -> Fund:
         if securities_disclosed
         else ()
     )
+    trend: tuple[TrendPoint, ...] = ()
+    if version == _SCHEMA_VERSION:
+        trend = tuple(
+            _trend_point(point, f"{where}.trend[{index}]")
+            for index, point in enumerate(_array(_field(obj, "trend", where), f"{where}.trend"))
+        )
     return Fund(
         ticker=ticker,
         name=_string(obj, "name", where),
@@ -172,6 +215,46 @@ def _fund(entry: object, where: str) -> Fund:
         top10_weight_end=_optional_number(obj, "top10_weight_end", where),
         flow_estimate_sum=_optional_number(obj, "flow_estimate_sum", where),
         changes=changes,
+        trend=trend,
+    )
+
+
+def _trend_point(entry: object, where: str) -> TrendPoint:
+    obj = _object(entry, where)
+    return TrendPoint(
+        week_end=_date(obj, "week_end", where),
+        top10_weight=_number(obj, "top10_weight", where),
+        turnover=_number(obj, "turnover", where),
+    )
+
+
+def _ownership(value: object, where: str) -> tuple[OwnershipSecurity, ...]:
+    obj = _object(value, where)
+    return tuple(
+        _ownership_security(entry, f"{where}.securities[{index}]")
+        for index, entry in enumerate(
+            _array(_field(obj, "securities", where), f"{where}.securities")
+        )
+    )
+
+
+def _ownership_security(entry: object, where: str) -> OwnershipSecurity:
+    obj = _object(entry, where)
+    disclosed = _bool(obj, "securities_disclosed", where)
+    if disclosed:
+        security_id: str | None = _string(obj, "security_id", where)
+        security_name: str | None = _string(obj, "security_name", where)
+    else:
+        # Counts-only row (D79): a supplied name or id is dropped, never rendered.
+        security_id = None
+        security_name = None
+    return OwnershipSecurity(
+        securities_disclosed=disclosed,
+        security_id=security_id,
+        security_name=security_name,
+        n_funds_start=_integer(obj, "n_funds_start", where),
+        n_funds_end=_integer(obj, "n_funds_end", where),
+        delta=_integer(obj, "delta", where),
     )
 
 
