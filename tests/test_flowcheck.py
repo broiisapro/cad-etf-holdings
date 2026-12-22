@@ -9,13 +9,16 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import duckdb
 import polars as pl
 import pytest
+from typer.testing import CliRunner
 
 from etfh.analytics import FundNotFoundError
+from etfh.cli import app
 from etfh.flowcheck import (
     ABSOLUTE_TOLERANCE,
     AUM_IDENTITY_TOLERANCE,
@@ -26,7 +29,10 @@ from etfh.flowcheck import (
     flow_checks,
 )
 from etfh.qa import exit_code, render, render_json, render_markdown, summarize
+from etfh.schema import DDL_FUND_METRICS, DDL_HOLDINGS
 from tests._analytics_helpers import make_con, metric
+
+runner = CliRunner()
 
 _NOV_2 = date(2026, 11, 2)
 _NOV_3 = date(2026, 11, 3)
@@ -353,3 +359,220 @@ def test_qa_fund_metrics_section_counts_flow_checks_as_warnings_only() -> None:
     assert early.metrics.flow_checks == ()
     assert "flow checks: 0 warning(s) (warnings only)" in render(early)
     con.close()
+
+
+def _write_metrics_db(
+    path: Path,
+    rows: list[dict[str, Any]],
+    *,
+    holdings: list[dict[str, Any]] | None = None,
+) -> Path:
+    con = duckdb.connect(str(path))
+    try:
+        con.execute(DDL_FUND_METRICS)
+        con.execute(DDL_HOLDINGS)
+        for row in rows:
+            con.execute(
+                "INSERT INTO fund_metrics VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    row["fund_ticker"],
+                    row["as_of_date"],
+                    row["known_at"],
+                    row["file_version"],
+                    row["nav_per_unit"],
+                    row["shares_outstanding"],
+                    row["aum"],
+                    row["currency"],
+                    row["source_id"],
+                    row["raw_file_sha256"],
+                ],
+            )
+        placeholders = ", ".join("?" for _ in range(19))
+        for row in holdings or []:
+            con.execute(
+                f"INSERT INTO holdings VALUES ({placeholders})",
+                [
+                    row["fund_ticker"],
+                    row["as_of_date"],
+                    row["known_at"],
+                    row["file_version"],
+                    row["security_id"],
+                    row["security_name"],
+                    row["security_ticker"],
+                    row["exchange"],
+                    row["isin"],
+                    row["cusip"],
+                    row["asset_class"],
+                    row["sector"],
+                    row["country"],
+                    row["currency"],
+                    row["weight"],
+                    row["shares"],
+                    row["market_value"],
+                    row["source_id"],
+                    row["raw_file_sha256"],
+                ],
+            )
+    finally:
+        con.close()
+    return path
+
+
+def test_flows_check_prints_findings_and_keeps_flow_rows(tmp_path: Path) -> None:
+    db = _write_metrics_db(
+        tmp_path / "etfh.duckdb",
+        [
+            metric(
+                "BAD",
+                _NOV_2,
+                nav=10.0,
+                shares=100.0,
+                aum=1000.0,
+                known_at=_KNOWN_2,
+            ),
+            metric(
+                "BAD",
+                _NOV_3,
+                nav=10.0,
+                shares=100.0,
+                aum=1200.0,
+                known_at=_KNOWN_3,
+            ),
+        ],
+    )
+    result = runner.invoke(
+        app,
+        [
+            "flows",
+            "--fund",
+            "BAD",
+            "--from",
+            "2026-11-02",
+            "--to",
+            "2026-11-03",
+            "--asof",
+            "2026-11-04",
+            "--db",
+            str(db),
+            "--check",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "flows BAD 2026-11-02..2026-11-03 as of 2026-11-04: 2 row(s)" in result.output
+    assert "flow checks for BAD 2026-11-02..2026-11-03: 2 finding(s)" in result.output
+    assert "warning aum_identity 2026-11-03" in result.output
+    assert "warning flow_residual 2026-11-03" in result.output
+    assert "method: Δshares × NAV" in result.output
+
+    plain = runner.invoke(
+        app,
+        [
+            "flows",
+            "--fund",
+            "BAD",
+            "--from",
+            "2026-11-02",
+            "--to",
+            "2026-11-03",
+            "--asof",
+            "2026-11-04",
+            "--db",
+            str(db),
+        ],
+    )
+    assert plain.exit_code == 0, plain.output
+    assert "flow checks" not in plain.output
+
+    machine = runner.invoke(
+        app,
+        [
+            "flows",
+            "--fund",
+            "BAD",
+            "--from",
+            "2026-11-02",
+            "--to",
+            "2026-11-03",
+            "--asof",
+            "2026-11-04",
+            "--db",
+            str(db),
+            "--json",
+            "--check",
+        ],
+    )
+    assert machine.exit_code == 0, machine.output
+    payload = json.loads(machine.output)
+    assert payload["method"].startswith("Δshares × NAV")
+    assert len(payload["rows"]) == 2
+    assert {entry["check"] for entry in payload["checks"]} == {
+        "aum_identity",
+        "flow_residual",
+    }
+    assert all(entry["severity"] == "warning" for entry in payload["checks"])
+
+    plain_json = runner.invoke(
+        app,
+        [
+            "flows",
+            "--fund",
+            "BAD",
+            "--from",
+            "2026-11-02",
+            "--to",
+            "2026-11-03",
+            "--asof",
+            "2026-11-04",
+            "--db",
+            str(db),
+            "--json",
+        ],
+    )
+    assert plain_json.exit_code == 0, plain_json.output
+    assert "checks" not in json.loads(plain_json.output)
+
+
+def test_flows_check_without_metrics_still_reports_zero_findings(tmp_path: Path) -> None:
+    holding = {
+        "fund_ticker": "HOLD",
+        "as_of_date": _NOV_2,
+        "known_at": _KNOWN_2,
+        "file_version": 1,
+        "security_id": "ISIN:CA600000AA15",
+        "security_name": "Fictional Alpha Corp.",
+        "security_ticker": None,
+        "exchange": None,
+        "isin": None,
+        "cusip": None,
+        "asset_class": "equity",
+        "sector": "Technology",
+        "country": "CA",
+        "currency": "CAD",
+        "weight": 1.0,
+        "shares": None,
+        "market_value": None,
+        "source_id": "daily",
+        "raw_file_sha256": "a" * 64,
+    }
+    db = _write_metrics_db(tmp_path / "hold.duckdb", [], holdings=[holding])
+    result = runner.invoke(
+        app,
+        [
+            "flows",
+            "--fund",
+            "HOLD",
+            "--from",
+            "2026-11-02",
+            "--to",
+            "2026-11-03",
+            "--asof",
+            "2026-11-04",
+            "--db",
+            str(db),
+            "--check",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "no fund metrics for HOLD yet" in result.output
+    assert "flow checks for HOLD 2026-11-02..2026-11-03: 0 finding(s)" in result.output
+    assert "method: Δshares × NAV" in result.output
