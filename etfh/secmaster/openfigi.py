@@ -154,6 +154,52 @@ class FigiLookup:
         key = _key(id_type, value, mic, exch_code)
         return self.lookup_many([key])[key]
 
+    def listings_for(
+        self,
+        id_type: str,
+        value: str,
+        *,
+        mic: str | None = None,
+        exch_code: str | None = None,
+    ) -> tuple[Listing, ...]:
+        """Return the cached listing rows for one identifier, without network.
+
+        The cache is the only evidence: a missing, unreadable or old-format
+        (no ``listings`` key) entry yields an empty tuple, and no request is
+        ever made. With no venue filter the unfiltered entry (how ISIN answers
+        are cached) is read first; when there is none, cached venue-filtered
+        entries for the same ``(id_type, value)`` are merged in file order and
+        de-duplicated.
+        """
+        normalized_type = id_type.strip().upper()
+        normalized_value = value.strip().upper()
+        if mic is not None or exch_code is not None:
+            key = _key(id_type, value, mic, exch_code)
+            found, _, _, listings = self._read_cache(key)
+            return listings if found else ()
+        unfiltered = _key(id_type, value, None, None)
+        found, _, _, listings = self._read_cache(unfiltered)
+        if found:
+            return listings
+        merged: list[Listing] = []
+        seen: set[Listing] = set()
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{normalized_type}_{normalized_value}_")
+        for path in sorted(self.cache_dir.glob(f"{safe}*.json")):
+            entry = self._read_path(path)
+            if entry is None:
+                continue
+            stored_key, _, _, path_listings = entry
+            if (
+                stored_key[0].strip().upper() != normalized_type
+                or stored_key[1].strip().upper() != normalized_value
+            ):
+                continue
+            for listing in path_listings:
+                if listing not in seen:
+                    seen.add(listing)
+                    merged.append(listing)
+        return tuple(merged)
+
     def lookup_many(self, jobs: Sequence[CacheKey]) -> dict[CacheKey, str | None]:
         """Resolve many keys, batching cache misses into API requests.
 
