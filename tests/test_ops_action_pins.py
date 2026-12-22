@@ -39,7 +39,12 @@ def test_manifest_pins_are_version_tags() -> None:
 def test_every_workflow_action_matches_the_manifest() -> None:
     seen: set[str] = set()
     paths = sorted(WORKFLOWS.glob("*.yml"))
-    assert {path.name for path in paths} == {"ci.yml", "collect.yml", "pages.yml"}
+    assert {path.name for path in paths} == {
+        "ci.yml",
+        "collect.yml",
+        "dataset.yml",
+        "pages.yml",
+    }
     for path in paths:
         document = yaml.safe_load(path.read_text(encoding="utf-8"))
         for uses in _uses(document):
