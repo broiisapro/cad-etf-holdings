@@ -99,6 +99,30 @@ Public output
     internal table and is the only place identifiers appear; :func:`write_outputs`
     writes it as ``per_event.internal.csv``.
 
+Robustness checks
+    Both checks are aggregate-only summaries per source kind (never pooled
+    across kinds) and sit under ``summary["by_source_kind"][kind]`` as well as
+    mirrored at the top level while a single kind is active.
+
+    Placebo: for each used event, ``placebo`` (K) pseudo-events are drawn with
+    replacement from trading days of the same symbol whose whole event window
+    lies inside the price grid and does not overlap the real event window. The
+    draw is seeded from ``seed``, the source kind, the event identifiers and
+    the symbol, so runs are reproducible. ``market_adjusted`` evaluates the
+    same abnormal-return formula at the pseudo day; ``market_model`` refits
+    ``alpha``/``beta`` over the pseudo event's estimation window. For each
+    sub-window the summary reports the distribution of the pooled pseudo CARs
+    (n, mean, sd, 5th/50th/95th percentiles), the distribution of the K
+    cross-sectional placebo means (5th/95th percentiles), and where the real
+    mean falls in both (``real_percentile``, ``mean_percentile``, and the
+    one-sided upper-tail ``empirical_p`` computed from the placebo means).
+
+    Size buckets: each source kind's used events are ordered by ``weight_after``
+    and split into three near-equal contiguous groups (``small``, ``medium``,
+    ``large``; sizes differ by at most one). Every bucket reports its weight
+    range and, per sub-window, n, mean CAR, t-statistic and the bootstrap CI.
+    The event frame therefore carries ``weight_after`` as part of its contract.
+
 Limits worth stating plainly: the study is exploratory and measures a
 cross-section with no other controls (size, sector, market moves beyond the
 benchmark); symbol resolution is US-listed only (see ``etfh.prices.symbol_for``)
@@ -109,6 +133,7 @@ portfolio date; and a small ``n_used`` makes the means and intervals noisy.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import random
@@ -124,6 +149,7 @@ import polars as pl
 __all__ = [
     "EVENT_COLUMNS",
     "MIN_ESTIMATION_DAYS",
+    "SIZE_BUCKETS",
     "SKIP_REASONS",
     "SOURCE_KINDS",
     "SUB_WINDOWS",
@@ -159,6 +185,9 @@ SKIP_REASONS: tuple[str, ...] = (
 #: Source kinds measured separately, in reporting order.
 SOURCE_KINDS: tuple[str, ...] = ("daily", "quarterly")
 
+#: Addition-size terciles, in ascending order of ``weight_after``.
+SIZE_BUCKETS: tuple[str, ...] = ("small", "medium", "large")
+
 #: Columns :func:`run_event_study` reads from the events frame (interfaces §5).
 EVENT_COLUMNS: tuple[str, ...] = (
     "fund_ticker",
@@ -169,6 +198,7 @@ EVENT_COLUMNS: tuple[str, ...] = (
     "event_type",
     "portfolio_date",
     "known_date",
+    "weight_after",
     "source_kind",
 )
 
@@ -211,6 +241,18 @@ _NOTES: tuple[str, ...] = (
     "cross-section; it is not a hypothesis test.",
     "Quarterly events are dated by the disclosure's known_date; the trade "
     "happened somewhere in the quarter before that disclosure.",
+    "Placebo: for each used event, k pseudo-events are drawn with replacement "
+    "from trading days of the same symbol whose whole event window lies in "
+    "the price grid and does not overlap the real event window; the draw is "
+    "seeded from the run seed and the event. market_model refits alpha/beta "
+    "at each pseudo-event. The pooled pseudo CAR distribution and the k "
+    "placebo cross-sectional means locate the real mean (real_percentile, "
+    "mean_percentile, empirical_p).",
+    "Size buckets split each source kind's used events, ordered by "
+    "weight_after, into three near-equal contiguous groups (small, medium, "
+    "large; sizes differ by at most one) and report n, mean CAR, t and "
+    "bootstrap CI per window; buckets and placebo are per source kind and "
+    "never pooled across kinds.",
 )
 
 _DISCLAIMER = (
@@ -301,6 +343,7 @@ class _Event:
     event_type: str
     portfolio_date: date
     known_date: date
+    weight_after: float
     source_kind: str
 
 
@@ -351,6 +394,7 @@ def run_event_study(
     estimation: tuple[int, int] = (-120, -11),
     model: Model = "market_adjusted",
     bootstrap: int = 2000,
+    placebo: int = 50,
     seed: int = 7,
 ) -> EventStudyResult:
     """Measure abnormal returns around each event.
@@ -367,7 +411,7 @@ def run_event_study(
     top-level accounting fields); nothing is dropped silently. Daily and
     quarterly events are measured separately and never pooled.
     """
-    _validate_arguments(window, estimation, model, bootstrap)
+    _validate_arguments(window, estimation, model, bootstrap, placebo)
     fitted = [
         (label, low, high)
         for label, low, high in SUB_WINDOWS
@@ -390,6 +434,7 @@ def run_event_study(
             window=window,
             estimation=estimation,
             bootstrap=bootstrap,
+            placebo=placebo,
             seed=seed,
             fitted=fitted,
         )
@@ -527,6 +572,28 @@ def run_event_study(
         )
         for kind in SOURCE_KINDS
     }
+    placebo_by_kind = {
+        kind: (
+            _placebo_block(
+                used_by_kind[kind],
+                series_for=symbol_series,
+                grid=grid,
+                fitted=fitted,
+                window=window,
+                estimation=estimation,
+                model=model,
+                k=placebo,
+                seed=seed,
+                kind=kind,
+            )
+            if used_by_kind[kind]
+            else _empty_placebo(fitted, placebo, seed)
+        )
+        for kind in SOURCE_KINDS
+    }
+    size_buckets_by_kind = {
+        kind: _size_buckets(used_by_kind[kind], fitted, bootstrap, seed) for kind in SOURCE_KINDS
+    }
 
     return EventStudyResult(
         per_event=_per_event_frame(ordered_used),
@@ -536,11 +603,14 @@ def run_event_study(
             n_used_by_kind={kind: len(used_by_kind[kind]) for kind in SOURCE_KINDS},
             skipped_by_kind=skipped_by_kind,
             windows_by_kind=windows_by_kind,
+            placebo_by_kind=placebo_by_kind,
+            size_buckets_by_kind=size_buckets_by_kind,
             model=model,
             benchmark=benchmark,
             window=window,
             estimation=estimation,
             bootstrap=bootstrap,
+            placebo=placebo,
             seed=seed,
         ),
     )
@@ -577,6 +647,7 @@ def _validate_arguments(
     estimation: tuple[int, int],
     model: str,
     bootstrap: int,
+    placebo: int,
 ) -> None:
     if window[0] > window[1]:
         raise ValueError(f"window must be ordered low..high, got {window!r}")
@@ -591,6 +662,8 @@ def _validate_arguments(
         raise ValueError(f"unknown model {model!r}; expected market_adjusted or market_model")
     if bootstrap < 1:
         raise ValueError(f"bootstrap must be at least 1 resample, got {bootstrap}")
+    if placebo < 1:
+        raise ValueError(f"placebo must be at least 1 pseudo-event per event, got {placebo}")
 
 
 def _ordered_events(
@@ -627,6 +700,9 @@ def _ordered_events(
         if not isinstance(portfolio_date, date):
             undated[source_kind] += 1
             continue
+        weight_after = row["weight_after"]
+        if not isinstance(weight_after, int | float) or not math.isfinite(float(weight_after)):
+            raise ValueError("events frame column 'weight_after' must be a finite number")
         rows.append(
             _Event(
                 fund_ticker=str(row["fund_ticker"]),
@@ -637,6 +713,7 @@ def _ordered_events(
                 event_type=str(row["event_type"]),
                 portfolio_date=portfolio_date,
                 known_date=known_date,
+                weight_after=float(weight_after),
                 source_kind=source_kind,
             )
         )
@@ -665,10 +742,15 @@ def _empty_result(
     window: tuple[int, int],
     estimation: tuple[int, int],
     bootstrap: int,
+    placebo: int,
     seed: int,
     fitted: list[tuple[str, int, int]],
 ) -> EventStudyResult:
     windows_by_kind = {kind: _empty_windows(fitted) for kind in SOURCE_KINDS}
+    placebo_by_kind = {kind: _empty_placebo(fitted, placebo, seed) for kind in SOURCE_KINDS}
+    size_buckets_by_kind = {
+        kind: _size_buckets([], fitted, bootstrap, seed) for kind in SOURCE_KINDS
+    }
     return EventStudyResult(
         per_event=pl.DataFrame(schema=_PER_EVENT_SCHEMA),
         car_by_day=pl.DataFrame(schema=_CAR_BY_DAY_SCHEMA),
@@ -677,11 +759,14 @@ def _empty_result(
             n_used_by_kind=dict.fromkeys(SOURCE_KINDS, 0),
             skipped_by_kind=skipped_by_kind,
             windows_by_kind=windows_by_kind,
+            placebo_by_kind=placebo_by_kind,
+            size_buckets_by_kind=size_buckets_by_kind,
             model=model,
             benchmark=benchmark,
             window=window,
             estimation=estimation,
             bootstrap=bootstrap,
+            placebo=placebo,
             seed=seed,
         ),
     )
@@ -904,11 +989,234 @@ def _t_stat(values: list[float]) -> float | None:
     count = len(values)
     if count < 2:
         return None
+    dispersion = _sample_sd(values)
+    if dispersion is None or dispersion <= 0.0:
+        return None
+    return (sum(values) / count) / (dispersion / math.sqrt(count))
+
+
+def _sample_sd(values: list[float]) -> float | None:
+    """Sample standard deviation (n - 1 denominator), or None below two points."""
+    count = len(values)
+    if count < 2:
+        return None
     mean = sum(values) / count
     variance = sum((value - mean) ** 2 for value in values) / (count - 1)
-    if variance <= 0.0:
-        return None
-    return mean / math.sqrt(variance / count)
+    return math.sqrt(variance)
+
+
+def _empty_placebo(fitted: list[tuple[str, int, int]], k: int, seed: int) -> dict[str, Any]:
+    return {
+        "k": k,
+        "seed": seed,
+        "n_events": 0,
+        "n_pseudo": 0,
+        "windows": {
+            label: {
+                "n_pseudo": 0,
+                "mean_car": None,
+                "sd_car": None,
+                "p05": None,
+                "median_car": None,
+                "p95": None,
+                "real_mean_car": None,
+                "real_percentile": None,
+                "replications": k,
+                "placebo_mean_p05": None,
+                "placebo_mean_p95": None,
+                "mean_percentile": None,
+                "empirical_p": None,
+            }
+            for label, _, _ in fitted
+        },
+    }
+
+
+def _placebo_seed(seed: int, kind: str, entry: _UsedEvent) -> int:
+    """Deterministic per-event stream seed, stable across processes."""
+    event = entry.event
+    key = (
+        f"{seed}|placebo|{kind}|{event.fund_ticker}|{event.security_id}|"
+        f"{event.known_date.isoformat()}|{entry.symbol}|{entry.event_day.isoformat()}"
+    )
+    digest = hashlib.sha256(key.encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big")
+
+
+def _placebo_candidates(
+    series: _Series,
+    grid: _Grid,
+    entry: _UsedEvent,
+    window: tuple[int, int],
+    fitted: list[tuple[str, int, int]],
+    model: Model,
+    estimation: tuple[int, int],
+) -> list[dict[str, float]]:
+    """Pseudo-event CARs at every eligible random-date position for one symbol.
+
+    A position is eligible when its whole event window lies inside the grid
+    (with a prior close for the first return), has no missing returns for the
+    security or the benchmark, and does not overlap the real event window. For
+    ``market_model`` the OLS fit is redone at the pseudo position.
+    """
+    real_day0 = grid.index[entry.event_day]
+    real_first = real_day0 + window[0]
+    real_last = real_day0 + window[1]
+    low_position = max(1 - window[0], 0)
+    high_position = len(grid.dates) - 1 - window[1]
+    candidates: list[dict[str, float]] = []
+    for position in range(low_position, high_position + 1):
+        first = position + window[0]
+        last = position + window[1]
+        if first < 1 or last >= len(grid.dates):
+            continue
+        if not (last < real_first or first > real_last):
+            continue
+        if any(
+            series.returns[index] is None or grid.returns[index] is None
+            for index in range(first, last + 1)
+        ):
+            continue
+        alpha = 0.0
+        beta = 0.0
+        if model == "market_model":
+            pairs = _estimation_pairs(series, grid, position, estimation)
+            estimate = _ols(pairs) if len(pairs) >= MIN_ESTIMATION_DAYS else None
+            if estimate is None:
+                continue
+            alpha, beta = estimate
+        ars: list[float] = []
+        for index in range(first, last + 1):
+            security_return = _require(series.returns[index])
+            benchmark_return = _require(grid.returns[index])
+            expected = (
+                benchmark_return if model == "market_adjusted" else alpha + beta * benchmark_return
+            )
+            ars.append(security_return - expected)
+        candidates.append(
+            {label: sum(ars[low - window[0] : high - window[0] + 1]) for label, low, high in fitted}
+        )
+    return candidates
+
+
+def _placebo_block(
+    used: list[_UsedEvent],
+    *,
+    series_for: Callable[[str], _Series | None],
+    grid: _Grid,
+    fitted: list[tuple[str, int, int]],
+    window: tuple[int, int],
+    estimation: tuple[int, int],
+    model: Model,
+    k: int,
+    seed: int,
+    kind: str,
+) -> dict[str, Any]:
+    labels = [label for label, _, _ in fitted]
+    if not used:
+        return _empty_placebo(fitted, k, seed)
+    per_event_draws: list[dict[str, list[float]]] = []
+    real_values: dict[str, list[float]] = {label: [] for label in labels}
+    for entry in used:
+        series = series_for(entry.symbol)
+        if series is None:
+            continue
+        candidates = _placebo_candidates(series, grid, entry, window, fitted, model, estimation)
+        if not candidates:
+            continue
+        rng = random.Random(_placebo_seed(seed, kind, entry))
+        draws = [candidates[rng.randrange(len(candidates))] for _ in range(k)]
+        per_event_draws.append({label: [draw[label] for draw in draws] for label in labels})
+        for label in labels:
+            real_values[label].append(entry.cars[label])
+    if not per_event_draws:
+        return _empty_placebo(fitted, k, seed)
+    event_count = len(per_event_draws)
+    windows: dict[str, dict[str, Any]] = {}
+    for label in labels:
+        pseudo = [value for draws in per_event_draws for value in draws[label]]
+        replications = [
+            sum(draws[label][index] for draws in per_event_draws) / event_count
+            for index in range(k)
+        ]
+        real_mean = sum(real_values[label]) / len(real_values[label])
+        sorted_pseudo = sorted(pseudo)
+        sorted_means = sorted(replications)
+        upper_tail = sum(1 for value in replications if value >= real_mean)
+        windows[label] = {
+            "n_pseudo": len(pseudo),
+            "mean_car": _round(sum(pseudo) / len(pseudo)),
+            "sd_car": _round(_sample_sd(pseudo)),
+            "p05": _round(_percentile(sorted_pseudo, 0.05)),
+            "median_car": _round(_percentile(sorted_pseudo, 0.5)),
+            "p95": _round(_percentile(sorted_pseudo, 0.95)),
+            "real_mean_car": _round(real_mean),
+            "real_percentile": _round(
+                sum(1 for value in pseudo if value <= real_mean) / len(pseudo)
+            ),
+            "replications": k,
+            "placebo_mean_p05": _round(_percentile(sorted_means, 0.05)),
+            "placebo_mean_p95": _round(_percentile(sorted_means, 0.95)),
+            "mean_percentile": _round(
+                sum(1 for value in replications if value <= real_mean) / len(replications)
+            ),
+            "empirical_p": _round((1 + upper_tail) / (len(replications) + 1)),
+        }
+    return {
+        "k": k,
+        "seed": seed,
+        "n_events": event_count,
+        "n_pseudo": event_count * k,
+        "windows": windows,
+    }
+
+
+def _size_buckets(
+    used: list[_UsedEvent],
+    fitted: list[tuple[str, int, int]],
+    bootstrap: int,
+    seed: int,
+) -> dict[str, dict[str, Any]]:
+    """Split used events by ``weight_after`` into three near-equal terciles.
+
+    Events are ordered by ``(weight_after, known_date, fund_ticker, security_id)``
+    and cut into contiguous groups whose sizes differ by at most one (the lower
+    buckets take the remainder). No event is dropped or counted twice.
+    """
+    ordered = sorted(
+        used,
+        key=lambda entry: (
+            entry.event.weight_after,
+            entry.event.known_date,
+            entry.event.fund_ticker,
+            entry.event.security_id,
+        ),
+    )
+    base, remainder = divmod(len(ordered), len(SIZE_BUCKETS))
+    offset = 0
+    buckets: dict[str, dict[str, Any]] = {}
+    for index, label in enumerate(SIZE_BUCKETS):
+        count = base + (1 if index < remainder else 0)
+        chunk = ordered[offset : offset + count]
+        offset += count
+        if chunk:
+            weights = [entry.event.weight_after for entry in chunk]
+            buckets[label] = {
+                "n_used": len(chunk),
+                "weight_min": _round(min(weights)),
+                "weight_max": _round(max(weights)),
+                "weight_mean": _round(sum(weights) / len(weights)),
+                "windows": _window_stats(chunk, fitted, bootstrap, seed),
+            }
+        else:
+            buckets[label] = {
+                "n_used": 0,
+                "weight_min": None,
+                "weight_max": None,
+                "weight_mean": None,
+                "windows": _empty_windows(fitted),
+            }
+    return buckets
 
 
 def _bootstrap_interval(
@@ -955,11 +1263,14 @@ def _summary(
     n_used_by_kind: dict[str, int],
     skipped_by_kind: dict[str, dict[str, int]],
     windows_by_kind: dict[str, dict[str, dict[str, Any]]],
+    placebo_by_kind: dict[str, dict[str, Any]],
+    size_buckets_by_kind: dict[str, dict[str, dict[str, Any]]],
     model: Model,
     benchmark: str,
     window: tuple[int, int],
     estimation: tuple[int, int],
     bootstrap: int,
+    placebo: int,
     seed: int,
 ) -> dict[str, Any]:
     sections = {
@@ -968,6 +1279,8 @@ def _summary(
             "n_used": n_used_by_kind[kind],
             "skipped": dict(skipped_by_kind[kind]),
             "windows": windows_by_kind[kind],
+            "placebo": placebo_by_kind[kind],
+            "size_buckets": size_buckets_by_kind[kind],
         }
         for kind in SOURCE_KINDS
     }
@@ -975,8 +1288,12 @@ def _summary(
     if len(active) <= 1:
         primary = active[0] if active else SOURCE_KINDS[0]
         top_windows: dict[str, dict[str, Any]] | None = windows_by_kind[primary]
+        top_placebo: dict[str, Any] | None = placebo_by_kind[primary]
+        top_buckets: dict[str, dict[str, Any]] | None = size_buckets_by_kind[primary]
     else:
         top_windows = None
+        top_placebo = None
+        top_buckets = None
     total_skipped = {
         reason: sum(skipped_by_kind[kind][reason] for kind in SOURCE_KINDS)
         for reason in SKIP_REASONS
@@ -992,6 +1309,8 @@ def _summary(
         "n_used": sum(n_used_by_kind.values()),
         "skipped": total_skipped,
         "windows": top_windows,
+        "placebo": top_placebo,
+        "size_buckets": top_buckets,
         "by_source_kind": sections,
         "bootstrap": {
             "resamples": bootstrap,
@@ -999,6 +1318,7 @@ def _summary(
             "level": 0.95,
             "method": "percentile",
         },
+        "placebo_k": placebo,
         "method": _METHOD_TEXT,
         "notes": list(_NOTES),
         "disclaimer": _DISCLAIMER,

@@ -23,6 +23,7 @@ from etfh.eventstudy import (
     run_event_study,
     write_outputs,
 )
+from etfh.prices import SyntheticPrices
 
 PRICE_SCHEMA: dict[str, Any] = {
     "symbol": pl.String,
@@ -138,6 +139,7 @@ def _event(
     event_type: str = "add",
     source_kind: str = "daily",
     window_note: str | None = None,
+    weight_after: float = 0.012,
 ) -> dict[str, Any]:
     return {
         "fund_ticker": fund,
@@ -149,8 +151,8 @@ def _event(
         "portfolio_date": known_date,
         "known_date": known_date,
         "weight_before": 0.0,
-        "weight_after": 0.012,
-        "delta": 0.012,
+        "weight_after": weight_after,
+        "delta": weight_after,
         "source_kind": source_kind,
         "window_note": window_note,
     }
@@ -850,6 +852,7 @@ def test_events_contract_columns_are_the_documented_ones() -> None:
         "event_type",
         "portfolio_date",
         "known_date",
+        "weight_after",
         "source_kind",
     )
 
@@ -875,3 +878,307 @@ def test_fetch_range_covers_estimation_and_the_forward_window() -> None:
     assert symbols == ("AAA", "SPY")
     assert start <= known - timedelta(days=190)
     assert end >= known + timedelta(days=10)
+
+
+# --------------------------------------------------------------------------- #
+# Robustness checks: placebo baseline and addition-size buckets
+# --------------------------------------------------------------------------- #
+
+_SYNTHETIC_DAY = date(2026, 6, 15)  # a Monday
+
+
+def _synthetic_events(
+    count: int = 12,
+    *,
+    weights: Sequence[float] | None = None,
+    source_kind: str = "daily",
+    known: date = _SYNTHETIC_DAY,
+    fund: str = "FNDS",
+) -> tuple[pl.DataFrame, dict[str, str]]:
+    """Fictional events with distinct US symbols for ``SyntheticPrices``."""
+    mapping: dict[str, str] = {}
+    rows: list[dict[str, Any]] = []
+    for index in range(count):
+        security_id = f"ISIN:SYNTH{index:03d}"
+        ticker = f"SYN{index:02d}"
+        mapping[security_id] = ticker
+        weight = float(weights[index]) if weights is not None else 0.01 + 0.001 * index
+        rows.append(
+            _event(
+                fund,
+                security_id,
+                known,
+                name=f"Fictional Synthetic {index}",
+                ticker=ticker,
+                source_kind=source_kind,
+                weight_after=weight,
+            )
+        )
+    return _events(*rows), mapping
+
+
+def _day0_shocks(
+    events: pl.DataFrame, mapping: Mapping[str, str], amount: float
+) -> dict[tuple[str, date], float]:
+    return {
+        (mapping[row["security_id"]], row["known_date"]): amount
+        for row in events.iter_rows(named=True)
+    }
+
+
+def test_placebo_without_shocks_agrees_with_the_real_mean_on_synthetic_prices() -> None:
+    events, mapping = _synthetic_events(12)
+    result = run_event_study(
+        events,
+        SyntheticPrices(seed=7),
+        symbol_for=_mapper(mapping),
+        placebo=30,
+        bootstrap=300,
+        seed=7,
+    )
+    summary = result.to_public_json()
+    placebo = summary["placebo"]
+    assert placebo["k"] == 30
+    assert placebo["seed"] == 7
+    assert placebo["n_events"] == 12
+    assert placebo["n_pseudo"] == 12 * 30
+    assert set(placebo["windows"]) == set(summary["windows"])
+    for label, stats in placebo["windows"].items():
+        real = summary["windows"][label]
+        assert stats["n_pseudo"] == 360
+        assert stats["real_mean_car"] == pytest.approx(real["mean_car"], abs=1e-9)
+        assert stats["p05"] <= stats["median_car"] <= stats["p95"]
+        assert stats["p05"] <= stats["mean_car"] <= stats["p95"]
+        assert stats["sd_car"] is not None and stats["sd_car"] > 0.0
+        assert 0.2 <= stats["real_percentile"] <= 0.8, (label, stats)
+        assert stats["mean_percentile"] > 0.0, (label, stats)
+        assert stats["placebo_mean_p05"] <= stats["placebo_mean_p95"]
+        assert stats["empirical_p"] > 0.02
+        # Without shocks the real mean is ordinary in the placebo baseline: near
+        # zero, inside the pseudo CAR 5..95 % band, and close to the placebo mean.
+        assert abs(real["mean_car"]) < 0.02, (label, real)
+        assert stats["p05"] < stats["real_mean_car"] < stats["p95"], (label, stats)
+        assert abs(stats["real_mean_car"] - stats["mean_car"]) < 0.015, (label, stats)
+
+
+def test_placebo_with_positive_shocks_puts_the_real_mean_in_the_upper_tail() -> None:
+    events, mapping = _synthetic_events(12)
+    shocks = _day0_shocks(events, mapping, 0.05)
+    result = run_event_study(
+        events,
+        SyntheticPrices(seed=7, shocks=shocks),
+        symbol_for=_mapper(mapping),
+        placebo=40,
+        bootstrap=300,
+        seed=7,
+    )
+    summary = result.to_public_json()
+    for label in ("[-1,1]", "[0,1]", "[0,5]", "[-5,5]"):
+        stats = summary["placebo"]["windows"][label]
+        real = summary["windows"][label]
+        assert real["mean_car"] > 0.03, (label, real)
+        assert stats["real_mean_car"] == pytest.approx(real["mean_car"], abs=1e-9)
+        assert abs(stats["mean_car"]) < 0.015, (label, stats)
+        assert stats["mean_percentile"] >= 0.95, (label, stats)
+        assert stats["empirical_p"] <= 0.05, (label, stats)
+    day0 = summary["placebo"]["windows"]["[0,1]"]
+    assert day0["real_percentile"] >= 0.9
+
+
+def test_placebo_with_negative_shocks_puts_the_real_mean_in_the_lower_tail() -> None:
+    events, mapping = _synthetic_events(10)
+    shocks = _day0_shocks(events, mapping, -0.05)
+    result = run_event_study(
+        events,
+        SyntheticPrices(seed=7, shocks=shocks),
+        symbol_for=_mapper(mapping),
+        placebo=30,
+        bootstrap=200,
+        seed=7,
+    )
+    summary = result.to_public_json()
+    real = summary["windows"]["[0,1]"]
+    stats = summary["placebo"]["windows"]["[0,1]"]
+    assert real["mean_car"] < -0.03
+    assert stats["real_percentile"] <= 0.1
+    assert stats["mean_percentile"] == 0.0
+
+
+def test_placebo_draws_are_seeded_and_never_overlap_the_real_event_window() -> None:
+    events, mapping = _synthetic_events(6)
+    shocks = _day0_shocks(events, mapping, 0.08)
+    prices = SyntheticPrices(seed=7, shocks=shocks)
+    options = {"symbol_for": _mapper(mapping), "placebo": 12, "bootstrap": 200, "seed": 7}
+    first = run_event_study(events, prices, **options)
+    again = run_event_study(events, prices, **options)
+    other = run_event_study(
+        events, prices, symbol_for=_mapper(mapping), placebo=12, bootstrap=200, seed=11
+    )
+    assert first.to_public_json()["placebo"] == again.to_public_json()["placebo"]
+    assert first.to_public_json()["size_buckets"] == again.to_public_json()["size_buckets"]
+    assert (
+        first.to_public_json()["placebo"]["windows"]["[0,1]"]
+        != other.to_public_json()["placebo"]["windows"]["[0,1]"]
+    )
+    # The shock sits inside each real event window; pseudo-events exclude that
+    # window entirely, so the placebo stays near zero while the real mean is large.
+    stats = first.to_public_json()["placebo"]["windows"]["[0,1]"]
+    assert first.to_public_json()["windows"]["[0,1]"]["mean_car"] > 0.05
+    assert abs(stats["mean_car"]) < 0.01
+    assert stats["real_percentile"] >= 0.95
+
+
+def test_size_buckets_terciles_follow_weight_after_and_show_the_shock_gradient() -> None:
+    weights = [0.010, 0.011, 0.012, 0.020, 0.021, 0.022, 0.030, 0.031, 0.032]
+    events, mapping = _synthetic_events(9, weights=weights)
+    shocks: dict[tuple[str, date], float] = {}
+    for row in events.iter_rows(named=True):
+        weight = float(row["weight_after"])
+        amount = 0.0 if weight < 0.02 else (0.05 if weight < 0.03 else 0.10)
+        shocks[(mapping[row["security_id"]], row["known_date"])] = amount
+    result = run_event_study(
+        events,
+        SyntheticPrices(seed=7, shocks=shocks),
+        symbol_for=_mapper(mapping),
+        placebo=10,
+        bootstrap=300,
+        seed=7,
+    )
+    summary = result.to_public_json()
+    buckets = summary["size_buckets"]
+    assert list(buckets) == ["small", "medium", "large"]
+    expected_ranges = {
+        "small": (0.010, 0.011, 0.012),
+        "medium": (0.020, 0.021, 0.022),
+        "large": (0.030, 0.031, 0.032),
+    }
+    for name, (low, middle, high) in expected_ranges.items():
+        bucket = buckets[name]
+        assert bucket["n_used"] == 3
+        assert bucket["weight_min"] == pytest.approx(low)
+        assert bucket["weight_max"] == pytest.approx(high)
+        assert bucket["weight_mean"] == pytest.approx((low + middle + high) / 3)
+        for stats in bucket["windows"].values():
+            assert set(stats) == {"mean_car", "t_stat", "ci_low", "ci_high", "n"}
+            assert stats["n"] == 3
+    assert sum(bucket["n_used"] for bucket in buckets.values()) == 9
+    day0 = {name: buckets[name]["windows"]["[0,1]"] for name in expected_ranges}
+    assert day0["small"]["mean_car"] < 0.02
+    assert day0["medium"]["mean_car"] > day0["small"]["mean_car"] + 0.02
+    assert day0["large"]["mean_car"] > day0["medium"]["mean_car"] + 0.02
+    assert day0["large"]["t_stat"] is not None and day0["large"]["t_stat"] > 2
+    assert day0["large"]["ci_low"] is not None and day0["large"]["ci_low"] > 0.03
+    assert summary["by_source_kind"]["daily"]["size_buckets"] == buckets
+
+
+def test_size_buckets_split_small_counts_without_losing_events() -> None:
+    weights = [0.05, 0.01, 0.03, 0.02, 0.04]
+    events, mapping = _synthetic_events(5, weights=weights)
+    result = run_event_study(
+        events,
+        SyntheticPrices(seed=7),
+        symbol_for=_mapper(mapping),
+        placebo=5,
+        bootstrap=100,
+    )
+    buckets = result.to_public_json()["size_buckets"]
+    assert [buckets[name]["n_used"] for name in ("small", "medium", "large")] == [2, 2, 1]
+    assert (buckets["small"]["weight_min"], buckets["small"]["weight_max"]) == (0.01, 0.02)
+    assert (buckets["medium"]["weight_min"], buckets["medium"]["weight_max"]) == (0.03, 0.04)
+    assert (buckets["large"]["weight_min"], buckets["large"]["weight_max"]) == (0.05, 0.05)
+    assert buckets["large"]["windows"]["[0,1]"]["t_stat"] is None
+    low = buckets["large"]["windows"]["[0,1]"]["ci_low"]
+    high = buckets["large"]["windows"]["[0,1]"]["ci_high"]
+    assert low == high
+    assert sum(buckets[name]["n_used"] for name in buckets) == 5
+
+
+def test_placebo_and_size_buckets_stay_per_source_kind_and_are_never_pooled() -> None:
+    daily, daily_map = _synthetic_events(6, source_kind="daily", fund="FNDD")
+    quarterly, quarterly_map = _synthetic_events(
+        4, source_kind="quarterly", fund="FNDQ", weights=[0.02, 0.03, 0.04, 0.05]
+    )
+    quarterly = quarterly.with_columns(
+        pl.lit("the trade happened somewhere in the quarter").alias("window_note")
+    )
+    events = pl.concat([daily, quarterly], how="vertical")
+    mapping = {**daily_map, **quarterly_map}
+    result = run_event_study(
+        events,
+        SyntheticPrices(seed=7),
+        symbol_for=_mapper(mapping),
+        placebo=10,
+        bootstrap=200,
+        seed=7,
+    )
+    summary = result.to_public_json()
+    assert summary["windows"] is None
+    assert summary["placebo"] is None
+    assert summary["size_buckets"] is None
+    daily_section = summary["by_source_kind"]["daily"]
+    quarterly_section = summary["by_source_kind"]["quarterly"]
+    assert daily_section["placebo"]["n_events"] == 6
+    assert daily_section["placebo"]["n_pseudo"] == 60
+    assert quarterly_section["placebo"]["n_events"] == 4
+    assert quarterly_section["placebo"]["n_pseudo"] == 40
+    assert sum(b["n_used"] for b in daily_section["size_buckets"].values()) == 6
+    assert [b["n_used"] for b in quarterly_section["size_buckets"].values()] == [2, 1, 1]
+    assert daily_section["size_buckets"]["small"]["n_used"] == 2
+
+
+def test_empty_result_still_reports_placebo_and_size_bucket_structures() -> None:
+    result = run_event_study(
+        _events(),
+        SyntheticPrices(seed=7),
+        symbol_for=_mapper({}),
+        placebo=15,
+        bootstrap=100,
+    )
+    summary = result.to_public_json()
+    assert summary["placebo"]["k"] == 15
+    assert summary["placebo"]["n_pseudo"] == 0
+    assert all(
+        stats["n_pseudo"] == 0 and stats["mean_car"] is None
+        for stats in summary["placebo"]["windows"].values()
+    )
+    assert list(summary["size_buckets"]) == ["small", "medium", "large"]
+    assert all(bucket["n_used"] == 0 for bucket in summary["size_buckets"].values())
+    assert all(
+        bucket["windows"]["[0,1]"]["mean_car"] is None
+        for bucket in summary["size_buckets"].values()
+    )
+    for kind in ("daily", "quarterly"):
+        section = summary["by_source_kind"][kind]
+        assert section["placebo"]["n_pseudo"] == 0
+        assert set(section["size_buckets"]) == {"small", "medium", "large"}
+
+
+def test_placebo_works_with_the_market_model_on_synthetic_prices() -> None:
+    events, mapping = _synthetic_events(5)
+    result = run_event_study(
+        events,
+        SyntheticPrices(seed=7),
+        symbol_for=_mapper(mapping),
+        model="market_model",
+        placebo=8,
+        bootstrap=200,
+        seed=7,
+    )
+    stats = result.to_public_json()["placebo"]["windows"]["[0,1]"]
+    assert stats["n_pseudo"] == 40
+    assert stats["sd_car"] is not None and stats["sd_car"] > 0.0
+    assert stats["p05"] <= stats["median_car"] <= stats["p95"]
+    assert 0.0 <= stats["real_percentile"] <= 1.0
+    assert stats["real_mean_car"] == pytest.approx(
+        result.to_public_json()["windows"]["[0,1]"]["mean_car"], abs=1e-9
+    )
+
+
+def test_placebo_k_must_be_positive() -> None:
+    with pytest.raises(ValueError, match="placebo"):
+        run_event_study(
+            _events(),
+            SyntheticPrices(seed=7),
+            symbol_for=_mapper({}),
+            placebo=0,
+        )
