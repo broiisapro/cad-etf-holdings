@@ -447,7 +447,7 @@ def test_workflow_ships_disabled_behind_the_repository_variable() -> None:
     assert job["if"] == "vars.ETFH_ACTIONS_COLLECT == 'true'"
     assert job["runs-on"] == "ubuntu-latest"
     assert job["timeout-minutes"] == 45
-    assert job["permissions"] == {"contents": "read"}
+    assert job["permissions"] == {"contents": "read", "issues": "write"}
     assert document["permissions"] == {"contents": "read"}
     assert document["concurrency"] == {"group": "collect", "cancel-in-progress": False}
 
