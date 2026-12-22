@@ -1,6 +1,6 @@
 # Epic 03 — Phase 1 ship
 
-**Status: repository preparation complete; the repository is public since 2026-10-28. Remaining ship steps: Streamlit Community Cloud deployment and the `v1.0.0` release.**
+**Status: shipped. The repository is public since 2026-10-28, `v1.0.0` is tagged, and the demo is live at <https://cad-etf-holdings.streamlit.app/> (deployed 2026-12-22).**
 
 ## Goal
 
@@ -62,12 +62,12 @@ deployed, made public or tagged until Epic 2 closed and the human approved
 - **Reproducible screenshots (C, D59).** `scripts/make_screenshots.py` starts the
   dashboard in demo mode on a free port, drives Chromium with Playwright (a
   one-off `uv run --with` tool, not a dependency) and writes
-  `docs/img/{fund,overlap,heatmap}.png` at 1400×900 and under 400 KB. It pins
+  `docs/img/{fund,week,overlap,heatmap,owners,trends}.png` at 1400×900 and under
+  400 KB. It pins
   the committed synthetic as-of date and fund pair from
   `tests/fixtures/expected_overlap.json`, and a test checks the images exist,
-  have the right size and come from demo mode. The committed images predate the
-  "This week" tab and still show a three-tab strip; they are regenerated in the
-  next wave, so the README does not claim they show four tabs.
+  have the right size and come from demo mode. The images were regenerated as
+  tabs were added (wave 09 and Phase 4).
 - **Release README and docs (D).** `README.md` is the ten-second version:
   opening paragraph, one screenshot, status, what it does, the weekly digest and
   the exploratory event study with their real commands, responsible collection,
@@ -168,35 +168,30 @@ deployed, made public or tagged until Epic 2 closed and the human approved
 
 ## Known limitations
 
-- **The repository is public but not released.** It went public on 2026-10-28
-  13:48 UTC; the Streamlit demo is not deployed and no release or `v1.0.0` tag
-  exists. Those two steps are the whole difference between this branch and a
-  release.
 - **The demo shows synthetic funds only.** Real derived aggregates in the public
   demo need an explicit human decision per source terms (D62).
-- **The README images are static and show three tabs.** Regenerate them with
-  `scripts/make_screenshots.py` after a dashboard UI change (the "This week" tab
-  arrived after the images); the test guards their size, not their visual
-  accuracy.
-- **Coverage and data limits are unchanged from Epic 2.** Eight approved issuer
-  sources, 52 real funds, quarterly disclosures as partial top-holdings lists,
-  fuzzy name proposals still unapproved, OpenFIGI optional and off by default.
+- **The README images are static.** Regenerate them with
+  `scripts/make_screenshots.py` after a dashboard UI change; the test guards
+  their size, not their visual accuracy.
+- **Coverage and data limits at this ship were those of Epic 2.** Eight approved
+  holdings sources, 52 real funds, quarterly disclosures as partial top-holdings
+  lists, fuzzy name proposals unapproved, OpenFIGI optional and off by default.
+  Current figures are in [Epic 8](epic-08-phase-4.md).
 
 ## Ship steps
 
-The repository is already public (2026-10-28) and hosted CI is proven, so the
-steps that remain are the two that need an external service or a release:
+All steps are complete, in this order:
 
-1. Deploy the demo on Streamlit Community Cloud: repository
+1. Hosted CI proven on the private repository by wave-08 PRs.
+2. Full-history secret scan and history path audit on a fresh mirror (clean,
+   four texts redacted); self-hosted runner removed; visibility changed to
+   public with secret scanning, push protection and fork-PR approval enabled
+   (D87–D89).
+3. `v1.0.0` tagged and released as code only (2026-10-28).
+4. Demo deployed on Streamlit Community Cloud on 2026-12-22 (D100):
+   <https://cad-etf-holdings.streamlit.app/>, repository
    `broiisapro/cad-etf-holdings`, branch `main`, main file `streamlit_app.py`,
-   Python 3.12, no secrets and no environment variables. Confirm the deployed
-   page shows the demo banner and the "This week" tab.
-2. Tag `v1.0.0`, publish a code-only release, and confirm the GitHub description
-   and topics still match the README.
-
-Already done, in the agreed order: hosted CI proven on the private repository by
-wave-08 PRs; full-history secret scan and history path audit on a fresh mirror
-(clean, four texts redacted); self-hosted runner removed; visibility changed to
-public with secret scanning, push protection and fork-PR approval enabled
-(D87–D89). The `v1.0.0` tag stays the last step, after the docs and the demo
-deployment.
+   Python 3.12, no secrets and no environment variables. It installs from
+   `uv.lock` and shows the synthetic demo only; the demo banner was checked on
+   the deployed page. The app follows `main`, so later dashboard changes reach
+   it without a redeploy step.

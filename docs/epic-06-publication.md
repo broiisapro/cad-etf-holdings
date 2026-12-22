@@ -25,7 +25,9 @@ maintainer's go-ahead (D79).
 ### Weekly digest (FR-3.1)
 
 `etfh.digest.build_digest(con, week_end, *, public, sources, funds, top_n=10,
-overlap_threshold=0.01)` returns a JSON-ready dict with `schema_version: 1`.
+overlap_threshold=0.01)` returns a JSON-ready dict with `schema_version: 2` (1
+before Phase 4, which added `ownership`, a per-fund `trend` and
+`ownership_top_n`; see [Epic 8](epic-08-phase-4.md)).
 
 - **Window.** `week_start = week_end - 7 days` and the default week end is the
   most recent Friday (`default_week_end`). `known_by` records
@@ -110,9 +112,10 @@ disclosures have settled, and on demand. It is skipped entirely unless
    `environment: github-pages`): `actions/deploy-pages` publishes the artifact
    and reports the page URL.
 
-The repository variables and secrets are listed under Interfaces (all unset
-today). Only this workflow deploys the site; the dashboard and the CLI never
-publish.
+The repository variables and secrets are listed under Interfaces. `ETFH_PAGES`
+has been `true` since the public ship and `ETFH_PAGES_REAL` is unset, so the
+published site is the synthetic demo. Only this workflow deploys the site; the
+dashboard and the CLI never publish.
 
 ### Large-addition events
 
@@ -185,7 +188,7 @@ dividend-adjusted closes, and omits unknown symbols instead of raising.
 
 `etfh.eventstudy.run_event_study(events, prices, *, symbol_for,
 benchmark="SPY", window=(-5, 5), estimation=(-120, -11),
-model="market_adjusted", bootstrap=2000, seed=7)`.
+model="market_adjusted", bootstrap=2000, placebo=50, seed=7)`.
 
 - **Calendar.** Benchmark dates define the trading-day grid. Day 0 is the first
   benchmark trading day on or after `known_date`; a day 0 more than ten calendar
@@ -214,11 +217,18 @@ model="market_adjusted", bootstrap=2000, seed=7)`.
 - **CLI.** `etfh event-study --db PATH --raw DIR --out DIR [--source
   tiingo|synthetic] [--benchmark SPY] [--min-weight 0.01] [--window -5,5]
   [--model market_adjusted|market_model] [--budget PATH] [--config DIR]
-  [--figi-cache DIR]`. It prints the public summary, how many events resolved
-  by ticker, by cached OpenFIGI mapping and not at all, the three output paths
-  and "results are exploratory". Missing prices or identifiers never raise:
-  they are counted skips. `--figi-cache` defaults to the build's
-  `~/.cache/etfh/openfigi`.
+  [--figi-cache DIR] [--include-quarterly] [--plan]`. It prints the public
+  summary, how many events resolved by ticker, by cached OpenFIGI mapping and
+  not at all, the three output paths and "results are exploratory". Missing
+  prices or identifiers never raise: they are counted skips. `--figi-cache`
+  defaults to the build's `~/.cache/etfh/openfigi`.
+- **Since Phase 4** ([Epic 8](epic-08-phase-4.md)). Events carry `window_note`
+  (null for daily ones); `--include-quarterly` reports daily and quarterly
+  events separately under `summary["by_source_kind"]`, each with `placebo` and
+  `size_buckets` sections; `run_event_study` requires `weight_after` and
+  `source_kind`. A live run follows the `--plan` ranges: a stored 404 counts as
+  "no data", a stored response only answers for days before its fetch date, and
+  no return is computed across a price gap of more than 10 calendar days.
 - **Demo resolution.** `--source synthetic` runs `SyntheticPrices` offline and
   resolves a security's own ticker on any venue, because the committed fixtures
   are TSX-listed; the command says so. The real source resolves a row by its US
@@ -291,7 +301,9 @@ All names below match the merged code.
   `etfh.digest.validate_digest(doc) -> None`;
   `etfh.digest.default_week_end(today: date) -> date`;
   `etfh.digest.securities_disclosed(fund, sources, public=...)`.
-- Digest document `schema_version: 1` (partial content):
+- Digest document, now `schema_version: 2`: adds `ownership` and a per-fund
+  `trend` ([Epic 8](epic-08-phase-4.md)); version 1 is still read. Version 1
+  (partial content):
   `week_start`, `week_end`, `known_by`, `public`, `demo`,
   `funds[]` (`ticker`, `issuer`, `name`, `securities_disclosed`, `status`,
   `portfolio_date_start`, `portfolio_date_end`, `counts`, `turnover`,
@@ -358,10 +370,10 @@ All names below match the merged code.
   `TIINGO_API_KEY` in the worktree; the gated path, the budget and the printing
   are covered with a fake source, and a `@pytest.mark.network` test exists for
   the real endpoint.
-- **The README images still show three tabs.** The "This week" tab was added
-  after the screenshots; regenerating them with `scripts/make_screenshots.py`
-  is the next wave's task (D90), and the docs say so instead of implying a
-  fourth tab is visible.
+- **The README images were not regenerated in wave 08.** The "This week" tab was
+  added after the screenshots; regenerating them with
+  `scripts/make_screenshots.py` was left to the next wave (D90) and has since
+  been done.
 
 ## Known limitations
 
@@ -385,10 +397,9 @@ All names below match the merged code.
   portfolio dates the collection has seen: a few weeks of daily files
   (September–October 2026) plus the quarterly disclosures. Daily backfill is not
   implemented, so an event study over years is not possible yet.
-- **Real publication is not enabled.** `ETFH_PAGES` is unset, so no Pages build
-  runs; `ETFH_PAGES_REAL` is unset and would additionally need the private data
-  checkout, the deploy-key secret and the maintainer's go-ahead. The first
-  Pages deployment will render the synthetic demo.
+- **Real publication is not enabled.** The Pages site renders the synthetic
+  demo. `ETFH_PAGES_REAL` is unset and would additionally need the private data
+  checkout, the deploy-key secret and the maintainer's go-ahead.
 - **The site was verified from markup and CSS, not in a browser.** Layout was
   checked at the 360 px and desktop breakpoints by reading the generated HTML/CSS
   and against a committed snapshot; no browser screenshot of the site is
