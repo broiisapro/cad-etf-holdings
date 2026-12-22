@@ -557,6 +557,25 @@ def test_cached_figi_resolver_keeps_listing_rows_in_the_first_snapshot(tmp_path:
     assert cached_figi_resolver(cache)("ISIN:CA600000AA16", None, None) == "FGH"
 
 
+def test_cached_figi_resolver_does_not_mix_isin_ids_with_ticker_cache(tmp_path: Path) -> None:
+    cache = tmp_path / "openfigi"
+    _write_cache_entry(
+        cache,
+        "TICKER",
+        "NWM",
+        "BBG000CA0001",
+        mic="XTSE",
+        listings=[
+            _listing("NWM", "UN", "BBG000US0001"),
+            _listing("NWM", "CT", "BBG000CA0001"),
+        ],
+    )
+    resolve = cached_figi_resolver(cache)
+
+    assert resolve("ISIN:CA600000AA15", "NWM", "XTSE") is None
+    assert resolve("TKR:XTSE:NWM", None, None) == "NWM"
+
+
 def test_cached_figi_resolver_does_not_create_a_missing_cache_dir(tmp_path: Path) -> None:
     cache = tmp_path / "missing"
     resolve = cached_figi_resolver(cache)
