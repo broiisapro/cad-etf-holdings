@@ -1,0 +1,274 @@
+[
+  {
+    "id": 901,
+    "slug": "eqfx",
+    "title": {"rendered": "Evolve Fictional Equity Index ETF"},
+    "acf": {
+      "ticker_symbol": "EQFX",
+      "active_fund": true,
+      "coming_soon": false,
+      "exclude_hedged_series": false,
+      "include_unhedged_series": true,
+      "include_usd_series": false,
+      "include_mutual_class_a": false,
+      "include_mutual_class_b": false,
+      "include_class_l": false,
+      "include_class_v": false,
+      "override_default_stock_exchange": false,
+      "exchange_symbol": "",
+      "display_exchange_symbol": "",
+      "series_details": [
+        {"label": "TICKER", "value": "EQFX"},
+        {"label": "LISTING EXCHANGE", "value": "Toronto Stock Exchange (TSX)"}
+      ],
+      "series_b_details": [
+        {"label": "TICKER", "value": "EQFX.B"},
+        {"label": "LISTING EXCHANGE", "value": "Toronto Stock Exchange (TSX)"}
+      ]
+    }
+  },
+  {
+    "id": 902,
+    "slug": "bdnf",
+    "title": {"rendered": "Evolve Fictional Bond Fund"},
+    "acf": {
+      "ticker_symbol": "BDNF",
+      "active_fund": true,
+      "coming_soon": false,
+      "exclude_hedged_series": false,
+      "include_unhedged_series": true,
+      "include_usd_series": true,
+      "include_mutual_class_a": true,
+      "include_mutual_class_b": true,
+      "include_class_l": false,
+      "include_class_v": false,
+      "override_default_stock_exchange": false,
+      "exchange_symbol": "",
+      "display_exchange_symbol": "",
+      "series_details": [
+        {"label": "TICKER", "value": "BDNF"},
+        {"label": "LISTING EXCHANGE", "value": "Toronto Stock Exchange (TSX)"}
+      ],
+      "series_b_details": [
+        {"label": "TICKER", "value": "BDNF.B"},
+        {"label": "LISTING EXCHANGE", "value": "Toronto Stock Exchange (TSX)"}
+      ],
+      "series_u_details": [
+        {"label": "TICKER", "value": "BDNF.U"},
+        {"label": "LISTING EXCHANGE", "value": "Toronto Stock Exchange (TSX)"}
+      ]
+    }
+  },
+  {
+    "id": 903,
+    "slug": "cashu",
+    "title": {"rendered": "Evolve Fictional USD Cash Fund"},
+    "acf": {
+      "ticker_symbol": "CASHU",
+      "active_fund": true,
+      "coming_soon": false,
+      "exclude_hedged_series": true,
+      "include_unhedged_series": false,
+      "include_usd_series": true,
+      "include_mutual_class_a": true,
+      "include_mutual_class_b": true,
+      "include_class_l": false,
+      "include_class_v": false,
+      "override_default_stock_exchange": false,
+      "exchange_symbol": "",
+      "display_exchange_symbol": "",
+      "series_u_details": [
+        {"label": "TICKER", "value": "CASHU.U"},
+        {"label": "LISTING EXCHANGE", "value": "Toronto Stock Exchange (TSX)"}
+      ]
+    }
+  },
+  {
+    "id": 904,
+    "slug": "cboex",
+    "title": {"rendered": "Evolve Fictional Cboe Growth Fund"},
+    "acf": {
+      "ticker_symbol": "CBOEX",
+      "active_fund": true,
+      "coming_soon": false,
+      "exclude_hedged_series": true,
+      "include_unhedged_series": true,
+      "include_usd_series": false,
+      "include_mutual_class_a": false,
+      "include_mutual_class_b": false,
+      "include_class_l": false,
+      "include_class_v": false,
+      "override_default_stock_exchange": true,
+      "exchange_symbol": "AQL",
+      "display_exchange_symbol": "CBOE",
+      "series_b_details": [
+        {"label": "TICKER", "value": "CBOEX"},
+        {"label": "LISTING EXCHANGE", "value": "Cboe"}
+      ]
+    }
+  },
+  {
+    "id": 905,
+    "slug": "mixf",
+    "title": {"rendered": "Evolve Fictional Balanced Portfolio"},
+    "acf": {
+      "ticker_symbol": "MIXF",
+      "active_fund": true,
+      "coming_soon": false,
+      "exclude_hedged_series": true,
+      "include_unhedged_series": true,
+      "include_usd_series": false,
+      "include_mutual_class_a": false,
+      "include_mutual_class_b": false,
+      "include_class_l": false,
+      "include_class_v": false,
+      "override_default_stock_exchange": false,
+      "exchange_symbol": "",
+      "display_exchange_symbol": "",
+      "series_b_details": [
+        {"label": "TICKER", "value": "MIXF"},
+        {"label": "LISTING EXCHANGE", "value": "Toronto Stock Exchange (TSX)"}
+      ]
+    }
+  },
+  {
+    "id": 906,
+    "slug": "secf",
+    "title": {"rendered": "Evolve Fictional All-Equity Portfolio"},
+    "acf": {
+      "ticker_symbol": "SECF",
+      "active_fund": true,
+      "coming_soon": false,
+      "exclude_hedged_series": true,
+      "include_unhedged_series": true,
+      "include_usd_series": false,
+      "include_mutual_class_a": false,
+      "include_mutual_class_b": false,
+      "include_class_l": false,
+      "include_class_v": false,
+      "override_default_stock_exchange": false,
+      "exchange_symbol": "",
+      "display_exchange_symbol": "",
+      "series_b_details": [
+        {"label": "TICKER", "value": "SECF"},
+        {"label": "LISTING EXCHANGE", "value": "Toronto Stock Exchange (TSX)"}
+      ]
+    }
+  },
+  {
+    "id": 907,
+    "slug": "crypt",
+    "title": {"rendered": "Evolve Fictional Crypto ETF"},
+    "acf": {
+      "ticker_symbol": "CRYPT",
+      "active_fund": true,
+      "coming_soon": false,
+      "exclude_hedged_series": true,
+      "include_unhedged_series": true,
+      "include_usd_series": false,
+      "include_mutual_class_a": false,
+      "include_mutual_class_b": false,
+      "include_class_l": false,
+      "include_class_v": false,
+      "override_default_stock_exchange": false,
+      "exchange_symbol": "",
+      "display_exchange_symbol": "",
+      "series_b_details": [
+        {"label": "TICKER", "value": "CRYPT"},
+        {"label": "LISTING EXCHANGE", "value": "Toronto Stock Exchange (TSX)"}
+      ]
+    }
+  },
+  {
+    "id": 908,
+    "slug": "mutf",
+    "title": {"rendered": "Evolve Fictional Mutual Fund Series"},
+    "acf": {
+      "ticker_symbol": "MUTF",
+      "active_fund": true,
+      "coming_soon": false,
+      "exclude_hedged_series": true,
+      "include_unhedged_series": false,
+      "include_usd_series": false,
+      "include_mutual_class_a": true,
+      "include_mutual_class_b": true,
+      "include_class_l": true,
+      "include_class_v": false,
+      "override_default_stock_exchange": false,
+      "exchange_symbol": "",
+      "display_exchange_symbol": ""
+    }
+  },
+  {
+    "id": 909,
+    "slug": "oldf",
+    "title": {"rendered": "Evolve Fictional Delisted ETF"},
+    "acf": {
+      "ticker_symbol": "OLDF",
+      "active_fund": false,
+      "coming_soon": false,
+      "exclude_hedged_series": false,
+      "include_unhedged_series": false,
+      "include_usd_series": false,
+      "include_mutual_class_a": false,
+      "include_mutual_class_b": false,
+      "include_class_l": false,
+      "include_class_v": false,
+      "override_default_stock_exchange": false,
+      "exchange_symbol": "",
+      "display_exchange_symbol": "",
+      "series_details": [
+        {"label": "TICKER", "value": "OLDF"},
+        {"label": "LISTING EXCHANGE", "value": "Toronto Stock Exchange (TSX)"}
+      ]
+    }
+  },
+  {
+    "id": 910,
+    "slug": "edge",
+    "title": {"rendered": "Evolve Innovation Index Fund"},
+    "acf": {
+      "ticker_symbol": "EDGE",
+      "active_fund": true,
+      "coming_soon": false,
+      "exclude_hedged_series": false,
+      "include_unhedged_series": false,
+      "include_usd_series": false,
+      "include_mutual_class_a": true,
+      "include_mutual_class_b": true,
+      "include_class_l": false,
+      "include_class_v": false,
+      "override_default_stock_exchange": false,
+      "exchange_symbol": "",
+      "display_exchange_symbol": "",
+      "series_details": [
+        {"label": "TICKER", "value": "EDGE"},
+        {"label": "LISTING EXCHANGE", "value": "Toronto Stock Exchange (TSX)"}
+      ]
+    }
+  },
+  {
+    "id": 911,
+    "slug": "soon",
+    "title": {"rendered": "Evolve Fictional Coming Soon ETF"},
+    "acf": {
+      "ticker_symbol": "SOON",
+      "active_fund": true,
+      "coming_soon": true,
+      "exclude_hedged_series": false,
+      "include_unhedged_series": false,
+      "include_usd_series": false,
+      "include_mutual_class_a": false,
+      "include_mutual_class_b": false,
+      "include_class_l": false,
+      "include_class_v": false,
+      "override_default_stock_exchange": false,
+      "exchange_symbol": "",
+      "display_exchange_symbol": "",
+      "series_details": [
+        {"label": "TICKER", "value": "SOON"},
+        {"label": "LISTING EXCHANGE", "value": "Toronto Stock Exchange (TSX)"}
+      ]
+    }
+  }
+]

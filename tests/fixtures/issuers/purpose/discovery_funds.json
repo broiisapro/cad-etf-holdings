@@ -1,0 +1,206 @@
+{
+  "funds": [
+    {
+      "name": "Purpose Fictional Dividend Fund",
+      "urlName": "purpose-fictional-dividend-fund",
+      "exchange": "Toronto Stock Exchange",
+      "active": true,
+      "assetClass": [
+        {
+          "fields": {
+            "slug": "equity",
+            "className": "Equity",
+            "displayName": "Equity"
+          }
+        }
+      ],
+      "series": {
+        "ETF": {
+          "name": "ETF",
+          "code": "PAAA",
+          "type": "etf"
+        },
+        "F": {
+          "name": "F",
+          "code": "PFCF1001",
+          "type": "series"
+        },
+        "A": {
+          "name": "A",
+          "code": "PFCF1000",
+          "type": "series"
+        }
+      }
+    },
+    {
+      "name": "Purpose Fictional Bond Fund",
+      "urlName": "purpose-fictional-bond-fund",
+      "exchange": "NEO Exchange",
+      "active": true,
+      "assetClass": [
+        {
+          "fields": {
+            "slug": "fixed-income",
+            "className": "Active Fixed Income",
+            "displayName": "Active Fixed Income"
+          }
+        }
+      ],
+      "series": {
+        "ETF": {
+          "name": "ETF (FX Hedged)",
+          "code": "PBND",
+          "type": "etf"
+        },
+        "ETF USD": {
+          "name": "ETF (USD)",
+          "code": "PBND.U",
+          "type": "etf"
+        },
+        "F": {
+          "name": "F",
+          "code": "PFCF2001",
+          "type": "series"
+        }
+      }
+    },
+    {
+      "name": "Purpose Fictional Cash Fund",
+      "urlName": "purpose-fictional-cash-fund",
+      "exchange": "Toronto Stock Exchange",
+      "active": true,
+      "assetClass": [
+        {
+          "fields": {
+            "slug": "cash",
+            "className": "Cash",
+            "displayName": "Cash"
+          }
+        }
+      ],
+      "series": {
+        "ETF": {
+          "name": "ETF",
+          "code": "PCMF",
+          "type": "etf"
+        }
+      }
+    },
+    {
+      "name": "Purpose Fictional Gold Fund",
+      "urlName": "purpose-fictional-gold-fund",
+      "exchange": "Toronto Stock Exchange",
+      "active": true,
+      "assetClass": [
+        {
+          "fields": {
+            "slug": "commodities",
+            "className": "Commodities",
+            "displayName": "Commodities"
+          }
+        }
+      ],
+      "series": {
+        "ETF": {
+          "name": "ETF (FX Hedged)",
+          "code": "PGOL",
+          "type": "etf"
+        }
+      }
+    },
+    {
+      "name": "Purpose Fictional Multi Asset Fund",
+      "urlName": "purpose-fictional-multi-asset-fund",
+      "exchange": "Toronto Stock Exchange",
+      "active": true,
+      "assetClass": [
+        {
+          "fields": {
+            "slug": "multi-asset",
+            "className": "Multi-Asset Class",
+            "displayName": "Multi-Asset Class"
+          }
+        }
+      ],
+      "series": {
+        "ETF": {
+          "name": "ETF",
+          "code": "PMIX",
+          "type": "etf"
+        }
+      }
+    },
+    {
+      "name": "Purpose Fictional Alternatives Fund",
+      "urlName": "purpose-fictional-alternatives-fund",
+      "exchange": "Toronto Stock Exchange",
+      "active": true,
+      "assetClass": [
+        {
+          "fields": {
+            "slug": "alternatives",
+            "className": "Alternatives",
+            "displayName": "Alternatives"
+          }
+        }
+      ],
+      "series": {
+        "ETF": {
+          "name": "ETF",
+          "code": "PALT",
+          "type": "etf"
+        }
+      }
+    },
+    {
+      "name": "Purpose Fictional Mutual Fund",
+      "urlName": "purpose-fictional-mutual-fund",
+      "exchange": "Toronto Stock Exchange",
+      "active": true,
+      "assetClass": [
+        {
+          "fields": {
+            "slug": "equity",
+            "className": "Equity",
+            "displayName": "Equity"
+          }
+        }
+      ],
+      "series": {
+        "F": {
+          "name": "F",
+          "code": "PFCF9001",
+          "type": "series"
+        },
+        "A": {
+          "name": "A",
+          "code": "PFCF9000",
+          "type": "series"
+        }
+      },
+      "code": "PMUT"
+    },
+    {
+      "name": "Purpose Fictional Delisted Fund",
+      "urlName": "purpose-fictional-delisted-fund",
+      "exchange": "Toronto Stock Exchange",
+      "active": false,
+      "assetClass": [
+        {
+          "fields": {
+            "slug": "equity",
+            "className": "Equity",
+            "displayName": "Equity"
+          }
+        }
+      ],
+      "series": {
+        "ETF": {
+          "name": "ETF",
+          "code": "POLD",
+          "type": "etf"
+        }
+      }
+    }
+  ]
+}
