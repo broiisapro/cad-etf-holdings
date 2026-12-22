@@ -16,6 +16,10 @@ Commands:
   metrics (NAV per unit, shares outstanding, AUM) from ``fund_metrics`` sources
   only, through the same terms gate; ``purpose_metrics`` is derived from the
   already-collected ``purpose_daily`` files and prints a ``derived:`` line.
+- ``sources --health --raw DIR [--date D] [--config DIR]
+  [--format text|markdown]`` lists every daily source with its newest data date
+  and age in business days, and marks it stale after five (counts and dates
+  only).
 - ``parse --raw DIR --out DIR [--config DIR]`` writes every parseable frame to
   ``<out>/parsed.parquet``.
 - ``build --raw DIR --out DIR [--config DIR] [--openfigi [--figi-cache DIR]]``
@@ -155,6 +159,9 @@ from etfh.site import render_site
 from etfh.source_health import (
     RunReport,
     StatusWatch,
+    health_lines,
+    health_markdown,
+    source_health,
 )
 from etfh.spotcheck import spotcheck as run_spotcheck
 from etfh.storage import RawStore
@@ -175,6 +182,7 @@ _FLOW_METHOD = "Δshares × NAV (estimate; ignores distributions and in-kind eff
 _DERIVED_METRICS = {"purpose_metrics": "purpose_daily"}
 _QA_FORMATS = ("text", "markdown", "json")
 _COLLECT_KINDS = ("daily", "quarterly", "all")
+_HEALTH_FORMATS = ("text", "markdown")
 # Failures that say nothing about what the issuer has published.
 _NO_ANSWER = (RobotsDisallowedError, HTTPRetryError, httpx.HTTPError)
 
@@ -296,6 +304,41 @@ def collect_aum(
                     continue
                 _collect_pair(fund, source_id, sources, day, client, store, report)
     _echo_summary(report)
+
+
+@app.command("sources")
+def sources_command(
+    health: Annotated[
+        bool, typer.Option("--health", help="how current each daily source is")
+    ] = False,
+    date_value: Annotated[
+        str, typer.Option("--date", help="YYYY-MM-DD or 'today' in America/Toronto")
+    ] = "today",
+    raw: Annotated[Path, typer.Option("--raw", help="raw store directory")] = Path("raw"),
+    config: Annotated[Path, typer.Option("--config", help="config directory")] = Path("config"),
+    output_format: Annotated[str, typer.Option("--format", help="text or markdown")] = "text",
+) -> None:
+    """Report on the configured sources from the raw store; contacts nobody."""
+    if not health:
+        raise typer.BadParameter("the only report so far is --health", param_hint="--health")
+    if output_format not in _HEALTH_FORMATS:
+        raise typer.BadParameter(
+            f"expected one of {', '.join(_HEALTH_FORMATS)}, got {output_format!r}",
+            param_hint="--format",
+        )
+    day = _parse_date(date_value, "--date")
+    if not raw.is_dir():
+        raise typer.BadParameter(f"raw store not found: {raw}", param_hint="--raw")
+    sources = load_sources(config / "sources.yaml")
+    funds = load_funds(config / "funds.csv", sources)
+    rows = source_health(
+        sources, funds, RawStore(raw).iter_raw(), day, derived=tuple(_DERIVED_METRICS)
+    )
+    if output_format == "markdown":
+        typer.echo(health_markdown(rows, day), nl=False)
+        return
+    for line in health_lines(rows):
+        typer.echo(line)
 
 
 @app.command()
