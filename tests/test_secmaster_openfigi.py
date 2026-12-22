@@ -123,6 +123,15 @@ def test_cache_hit_makes_no_request_and_records_the_key(
         "exch_code": None,
         "composite_figi": "BBG000AAA111",
         "ambiguous": False,
+        "listings": [
+            {
+                "ticker": None,
+                "exch_code": None,
+                "composite_figi": "BBG000AAA111",
+                "market_sector": None,
+                "security_type": None,
+            }
+        ],
     }
 
 
