@@ -29,6 +29,11 @@ too. Such a list sums to 100% minus those lines, so the rule carries each
 printed line the list leaves out into the frame: the file then ties exactly to
 the total the document states. A numbered "top N holdings" table is a selection
 and never gets the lines.
+
+A holding that is physical bullion ("Gold Bars", "Silver Bullion (1,250 oz)")
+is classed ``commodity``, and the file records the same ``commodity_quantity=``
+note as a daily commodity feed, listing those holdings as printed. QA then
+reports the lines as physical commodities, not as unmatched securities (D82).
 """
 
 from __future__ import annotations
