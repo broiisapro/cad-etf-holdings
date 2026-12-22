@@ -5,8 +5,10 @@
 # login, see ops/launchd/com.etfh.collect.plist and ops/install_launchd.sh) or
 # by hand. Uses the repository this script lives in; no hard-coded paths.
 #
-# Collects daily holdings files and daily fund metrics (NAV, shares
-# outstanding, AUM), then rebuilds the dataset and reports QA. Loads
+# Same order and budgets as ops/actions_collect.sh (ops/collect_budget.sh):
+# daily holdings files, daily fund metrics (NAV, shares outstanding, AUM), the
+# quarterly disclosures that are due, then the build and QA. The last check
+# dates are kept in <repo>/.etfh/quarterly_checks.json. Loads
 # <repo>/.env when present so launchd (which starts with a minimal
 # environment) sees ETFH_USER_AGENT and the optional OPENFIGI_API_KEY. Values
 # are never echoed. Adds the usual uv install locations to PATH and fails with
@@ -46,14 +48,26 @@ if [ -z "${ETFH_USER_AGENT:-}" ]; then
     exit 2
 fi
 
+. "$REPO/ops/collect_budget.sh"
+
 echo "etfh: collect start $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-uv run etfh collect --date today --raw "$REPO/raw" || {
+uv run etfh collect --kind daily --max-minutes "$DAILY_MAX_MINUTES" --date today --raw "$REPO/raw" || {
     echo "etfh: warning: collect exited $?; continuing to the metrics collection" >&2
 }
 
 uv run etfh collect-aum --date today --raw "$REPO/raw" || {
-    echo "etfh: warning: collect-aum exited $?; continuing to the build" >&2
+    echo "etfh: warning: collect-aum exited $?; continuing to the quarterly pass" >&2
 }
+
+QUARTERLY_MINUTES="$(quarterly_minutes "$SECONDS")"
+if [ "$QUARTERLY_MINUTES" -gt 0 ]; then
+    uv run etfh collect --kind quarterly --max-minutes "$QUARTERLY_MINUTES" \
+        --date today --raw "$REPO/raw" || {
+        echo "etfh: warning: quarterly collect exited $?; continuing to the build" >&2
+    }
+else
+    echo "etfh: quarterly pass skipped: $((SECONDS / 60)) min already elapsed"
+fi
 
 BUILD_ARGS=(--raw "$REPO/raw" --out "$REPO/build")
 if [ "${ETFH_OPENFIGI:-0}" = "1" ]; then
