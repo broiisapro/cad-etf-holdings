@@ -123,7 +123,8 @@ class TestSchedule:
         plan = _plan(_needs("A", "B", "C", "D", "E", "F", "G", "H"), budget)
         schedule = plan.schedule
         # 9 requests: hours of 2, days of 4.
-        assert (schedule.next_run, schedule.runs, schedule.days, schedule.months) == (2, 5, 3, 1)
+        assert (schedule.next_run, schedule.runs, schedule.days) == (2, 5, 3)
+        assert schedule.month_waits == 0
 
     def test_what_is_already_used_counts(self, tmp_path: Path) -> None:
         budget = _budget(tmp_path, per_hour=3)
@@ -141,7 +142,7 @@ class TestSchedule:
         plan = _plan(_needs("AAA", "BBB", "ZZZ"), budget)
         assert [r.symbol for r in plan.requests] == ["SPY", "ZZZ", "AAA", "BBB"]
         assert plan.new_month_symbols == 3
-        assert (plan.schedule.next_run, plan.schedule.months) == (3, 2)
+        assert (plan.schedule.next_run, plan.schedule.month_waits) == (3, 1)
 
     def test_stored_requests_cost_nothing(self, tmp_path: Path) -> None:
         plan = _plan(_needs("AAA", "BBB"), _budget(tmp_path), cached=frozenset({"SPY", "AAA"}))

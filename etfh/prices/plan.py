@@ -59,7 +59,7 @@ class BudgetSchedule:
     next_run: int  #: requests a run started now can make
     runs: int  #: runs, at most one per hourly window
     days: int
-    months: int
+    month_waits: int  #: calendar months to wait for the symbol limit
 
 
 @dataclass(frozen=True)
@@ -160,7 +160,6 @@ def _schedule(
     run_id = day_id = month_id = 0
     runs: set[int] = set()
     days: set[int] = set()
-    months: set[int] = set()
     next_run = 0
     for request in pending:
         if request.symbol not in symbols and len(symbols) >= budget.symbols_per_month:
@@ -176,10 +175,9 @@ def _schedule(
         hour, day = hour + 1, day + 1
         runs.add(run_id)
         days.add(day_id)
-        months.add(month_id)
         if run_id == 0:
             next_run += 1
-    return BudgetSchedule(next_run=next_run, runs=len(runs), days=len(days), months=len(months))
+    return BudgetSchedule(next_run=next_run, runs=len(runs), days=len(days), month_waits=month_id)
 
 
 class _Closes(Protocol):

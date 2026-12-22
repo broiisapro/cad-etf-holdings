@@ -139,6 +139,7 @@ def test_plan_lists_requests_without_network_key_or_writes(
     assert "TIINGO_API_KEY not set" in result.output
     assert "2 of 3 event(s) resolved (2 by ticker" in result.output
     assert "unresolved securities (1): TKR:XTSE:NOPE" in result.output
+    assert "`etfh build --openfigi` fills the cache" in result.output
     assert [row[0] for row in _planned(result.output)] == ["SPY", "AAA", "BBB"]
     assert {row[2] for row in _planned(result.output)} == {"2026-11-01"}
     assert "requests this hour: 0 + 3 / 50 (headroom 47)" in result.output
@@ -155,6 +156,23 @@ def test_plan_shows_the_wait_when_the_hour_is_nearly_used(tmp_path: Path, api: F
     assert "at least 2 run(s) over 1 day(s)" in result.output
     assert "a run now can fetch 1" in result.output
     assert KEY not in result.output
+
+
+def test_plan_says_when_the_symbol_limit_means_waiting_a_month(
+    tmp_path: Path, api: FakeApi
+) -> None:
+    _database(tmp_path)
+    path = _budget_file(tmp_path)
+    path.parent.mkdir(parents=True)
+    used = [f"S{number}" for number in range(500)]
+    path.write_text(
+        json.dumps({"month": NOW.strftime("%Y-%m"), "month_symbols": used}), encoding="utf-8"
+    )
+    result = runner.invoke(app, _arguments(tmp_path, "--plan"))
+    assert result.exit_code == 0, result.output
+    assert "symbols this month: 500 + 3 / 500 (over by 3)" in result.output
+    assert "waiting 1 calendar month(s) for the symbol limit" in result.output
+    assert "a run now can fetch 0" in result.output
 
 
 def test_plan_with_nothing_resolvable_requests_nothing(tmp_path: Path, api: FakeApi) -> None:

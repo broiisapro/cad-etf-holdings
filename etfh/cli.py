@@ -114,6 +114,7 @@ from etfh.parse.registry import find_parser
 from etfh.prices import (
     ApiKeyMissingError,
     BudgetExceededError,
+    BudgetSchedule,
     PlannedPrices,
     PriceBudget,
     PriceFetchError,
@@ -1244,9 +1245,9 @@ def event_study(
         typer.echo(f"price source: {_PRICE_SOURCE_ID} (budget {budget_path})")
         typer.echo(f"figi cache: {figi_cache}")
         figi = cached_figi_resolver(figi_cache)
-        needs = price_needs(events, symbol_for=_counted_resolution(symbol_for, figi)[0])
-        make_plan = partial(_price_plan, needs, benchmark, raw, configured, budget_path)
         try:
+            needs = price_needs(events, symbol_for=_counted_resolution(symbol_for, figi)[0])
+            make_plan = partial(_price_plan, needs, benchmark, raw, configured, budget_path)
             planned = make_plan()
         except ValueError as error:
             typer.echo(f"error: {error}", err=True)
@@ -1761,9 +1762,15 @@ def _stopped_at_budget(plan: PricePlan) -> str:
     return (
         f"stopped at the budget: {len(plan.cached)} of {len(plan.requests)} planned request(s) "
         f"are in the raw store, {len(plan.pending)} left (at least {schedule.runs} more run(s) "
-        f"over {schedule.days} day(s)). No results written; run the same command again after "
-        "the limit resets to resume."
+        f"over {schedule.days} day(s){_month_wait(schedule)}). No results written; run the same "
+        "command again after the limit resets to resume."
     )
+
+
+def _month_wait(schedule: BudgetSchedule) -> str:
+    if not schedule.month_waits:
+        return ""
+    return f", waiting {schedule.month_waits} calendar month(s) for the symbol limit"
 
 
 def _show_price_plan(
@@ -1813,6 +1820,11 @@ def _show_price_plan(
         typer.echo(f"figi cache: {figi_cache}")
     typer.echo(f"events: {events.height} ({events.height - len(trail)} without a date)")
     typer.echo(_symbol_resolution_line(counts))
+    if not demo and counts["none"] and not any(figi_cache.glob("*.json")):
+        typer.echo(
+            "no cached OpenFIGI mappings, so rows without a US ticker stay unresolved; "
+            "`etfh build --openfigi` fills the cache"
+        )
     for line in _price_plan_lines(plan, trail, benchmark):
         typer.echo(line)
 
@@ -1867,8 +1879,8 @@ def _price_plan_lines(
     schedule = plan.schedule
     if pending:
         lines.append(
-            f"schedule: at least {schedule.runs} run(s) over {schedule.days} day(s) in "
-            f"{schedule.months} month(s); a run now can fetch {schedule.next_run}"
+            f"schedule: at least {schedule.runs} run(s) over {schedule.days} day(s)"
+            f"{_month_wait(schedule)}; a run now can fetch {schedule.next_run}"
         )
     else:
         lines.append("schedule: nothing to fetch; one run computes the study from the raw store")
