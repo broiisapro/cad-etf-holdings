@@ -16,6 +16,19 @@ to ``normalize_exchange`` unchanged (never guessed here) and listed in the
 ``exchange_codes=`` note so the mapping table can be extended from real
 evidence.
 
+Only ``EQUITY`` lines and exchange-listed preferreds (``PPL/PO CN PFD``) carry a
+market. The bond and savings funds use other shapes, where the second token is
+not a market:
+
+- ``RY 3.411 06/12/29``, ``NWG 4 1/2 PERP`` — a bond. ``SECURITY_NAME`` holds the
+  issuer alone, so every bond of one bank would share the bank's name and could
+  be taken for its common stock. The coupon and maturity are therefore written
+  into the name the way other issuers print them (``Royal Bank of Canada 3.411%
+  06/12/2029``).
+- ``ACAHB 2024-1 A1`` — a securitisation tranche — and ``11271J545 PFD`` — a
+  preferred share identified by number: the descriptor is appended to the name.
+- ``SCOTIA CASH``, ``CIBC CASH USD`` — a bank deposit, which is cash.
+
 Market codes follow D57: a code that names one venue becomes the exchange MIC
 and the bare symbol stays the ticker; a Bloomberg country-composite code
 (``US``, ``CN``, ``JP``, ...) aggregates several venues, so the row keeps
@@ -42,6 +55,7 @@ import csv
 import io
 import re
 from collections.abc import Iterable
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +94,21 @@ _DERIVATIVE_WORD = re.compile(r"\b(?:option|futures?|forwards?|swaps?|warrants?)
 # e.g. "GOOG US 10/16/26 C360". Some files name the row without the word
 # "Option", so the ticker shape is checked as well.
 _OPTION_TICKER = re.compile(r"\b\d{1,2}/\d{1,2}/\d{2,4}\s+[CP]\d", re.IGNORECASE)
+# "<symbol> [coupon] <maturity>" or "<symbol> <coupon> PERP". The coupon is a
+# decimal, a whole number with a fraction ("6 7/8"), "Float", or absent (a
+# treasury bill). Years are two digits up to 2079 and four digits after that.
+_BOND_TICKER = re.compile(
+    r"^\S+(?:\s+(?P<coupon>FLOAT|\d+(?:\.\d+)?(?:\s+\d+/\d+)?))?"
+    r"\s+(?:(?P<month>\d{1,2})/(?P<day>\d{1,2})/(?P<year>\d{4}|\d{2})|(?P<perp>PERP))$",
+    re.IGNORECASE,
+)
+# "<deal> <series> <class>", e.g. "OCP 2024-35X A1R".
+_TRANCHE_TICKER = re.compile(r"^\S+\s+(?=\S*\d)\S+\s+[A-Z][A-Z0-9]{0,2}$", re.IGNORECASE)
+_NUMBERED_PREFERRED = re.compile(r"^(?=\S*\d)\S+\s+PFD$", re.IGNORECASE)
+# Bloomberg sector words that end a descriptor and are never a market code.
+# Futures and currency contracts are listed under the first three.
+_CONTRACT_WORDS = frozenset({"COMDTY", "INDEX", "CURNCY"})
+_SECTOR_WORDS = _CONTRACT_WORDS | {"PFD", "CORP", "GOVT", "CASH"}
 _CURRENCIES = {
     "CAD",
     "USD",
@@ -155,13 +184,58 @@ def _split_ticker(value: str) -> tuple[str | None, str | None, str | None]:
     return symbol, market, descriptor
 
 
+def _bond_terms(ticker: str) -> str | None:
+    """The coupon and maturity in a bond ticker as ``"3.411% 06/12/2029"``."""
+    match = _BOND_TICKER.match(ticker)
+    if match is None:
+        return None
+    terms: list[str] = []
+    coupon = match.group("coupon")
+    if coupon is not None and coupon.upper() == "FLOAT":
+        terms.append("Float")
+    elif coupon is not None:
+        whole, _, fraction = coupon.partition(" ")
+        value = Decimal(whole)
+        if fraction:
+            numerator, denominator = fraction.split("/")
+            if int(denominator) == 0:
+                return None
+            value += Decimal(numerator) / Decimal(denominator)
+        terms.append(f"{value.normalize():f}%")
+    if match.group("perp") is not None:
+        terms.append("PERP")
+    else:
+        year = match.group("year")
+        terms.append(
+            f"{int(match.group('month')):02d}/{int(match.group('day')):02d}/"
+            f"{year if len(year) == 4 else '20' + year}"
+        )
+    return " ".join(terms)
+
+
 def _asset_class(name: str, ticker: str) -> str:
-    lowered = name.lower()
-    if "cash" in lowered or ticker.lower().startswith("cash"):
+    tokens = ticker.upper().split()
+    last = tokens[-1] if tokens else ""
+    # A listed fund may have "Cash" in its name or ticker; a deposit or a cash
+    # line is never an EQUITY line.
+    if last != "EQUITY" and (ticker.upper().startswith("CASH") or "CASH" in tokens):
         return "cash"
-    if _DERIVATIVE_WORD.search(name) or _OPTION_TICKER.search(ticker):
+    if last != "EQUITY" and "cash" in name.lower():
+        return "cash"
+    if last in _CONTRACT_WORDS or _DERIVATIVE_WORD.search(name) or _OPTION_TICKER.search(ticker):
         return "derivative"
+    if _BOND_TICKER.match(ticker) or (last not in _SECTOR_WORDS and _TRANCHE_TICKER.match(ticker)):
+        return "fixed_income"
     return "equity"
+
+
+def _full_name(name: str, ticker: str, asset_class: str) -> str:
+    """The issuer's name plus the terms only the ticker column states."""
+    if asset_class == "fixed_income":
+        return f"{name} {_bond_terms(ticker) or ticker}"
+    if asset_class == "equity" and _NUMBERED_PREFERRED.match(ticker):
+        return f"{name} {ticker}"
+    return name
 
 
 def _cash_currency(name: str, raw_ticker: str) -> str | None:
@@ -206,10 +280,12 @@ class EvolveParser:
             weight_cells.append(weight_cell)
             symbol, market, descriptor = _split_ticker(raw_ticker)
             asset_class = _asset_class(name, raw_ticker)
+            if asset_class == "fixed_income" or market in _SECTOR_WORDS:
+                market = None
             derivative = asset_class == "derivative"
             if market is not None and asset_class != "cash":
                 exchange_codes.add(market)
-            if derivative:
+            if derivative or asset_class == "fixed_income":
                 exchange = normalize_exchange(market)
                 security_ticker = descriptor
             else:
@@ -225,7 +301,7 @@ class EvolveParser:
                     security_ticker = symbol
             rows.append(
                 {
-                    "security_name": name,
+                    "security_name": _full_name(name, raw_ticker, asset_class),
                     "security_ticker": security_ticker,
                     # Cash rows carry a currency where equities carry a market.
                     "exchange": None if asset_class == "cash" else exchange,
