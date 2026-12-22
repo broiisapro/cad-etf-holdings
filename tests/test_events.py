@@ -46,6 +46,7 @@ _EXPECTED_SCHEMA = {
     "weight_after": pl.Float64,
     "delta": pl.Float64,
     "source_kind": pl.String,
+    "window_note": pl.String,
 }
 
 
@@ -86,6 +87,7 @@ def test_add_is_absent_from_the_previous_portfolio() -> None:
     assert row["weight_after"] == 0.2
     assert row["delta"] == pytest.approx(0.2)
     assert row["source_kind"] == "daily"
+    assert row["window_note"] is None
 
 
 def test_increase_needs_the_weight_change_threshold() -> None:
@@ -429,10 +431,16 @@ def test_quarterly_mode_adds_only_relative_to_the_previous_quarterly_list() -> N
     row = quarterly.row(0, named=True)
     assert row["event_type"] == "add"
     assert row["portfolio_date"] == Q2
+    assert row["known_date"] == date(2026, 10, 1)
+    assert row["weight_before"] == 0.0
     assert row["weight_after"] == pytest.approx(0.15)
+    assert isinstance(row["window_note"], str)
+    assert "quarter" in row["window_note"]
+    assert "somewhere" in row["window_note"]
     # The daily chain is unchanged and never compares against quarterly rows.
     daily = events.filter(pl.col("source_kind") == "daily")
     assert daily["security_id"].to_list() == ["ISIN:Z"]
+    assert daily["window_note"].null_count() == daily.height
 
 
 def test_quarterly_only_fund_has_no_events_without_a_previous_list() -> None:

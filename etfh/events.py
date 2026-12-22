@@ -32,7 +32,10 @@ as their own chain per fund: only additions relative to the previous quarterly
 list count, a security missing from a partial list is never a drop, and a weight
 change between two partial lists is never an ``increase`` (the missing part of
 the list makes the two weights incomparable). Quarterly events carry
-``source_kind = "quarterly"``; daily events carry ``"daily"``.
+``source_kind = "quarterly"``; daily events carry ``"daily"``. Quarterly events
+also carry a ``window_note`` explaining that the trade happened somewhere in
+the quarter between the two disclosures; the note is null for daily events,
+whose portfolio date is an exact observation rather than a quarterly window.
 
 Cash, FX, derivative and documented balancing rows ("Other Assets less
 Liabilities", D33/D80c) are not securities, and unmatched rows have no
@@ -71,6 +74,7 @@ EVENT_COLUMNS: tuple[str, ...] = (
     "weight_after",
     "delta",
     "source_kind",
+    "window_note",
 )
 
 _EVENT_SCHEMA: dict[str, Any] = {
@@ -86,6 +90,7 @@ _EVENT_SCHEMA: dict[str, Any] = {
     "weight_after": pl.Float64,
     "delta": pl.Float64,
     "source_kind": pl.String,
+    "window_note": pl.String,
 }
 
 _NON_SECURITY_CLASSES = ("cash", "fx", "derivative")
@@ -93,6 +98,13 @@ _NON_SECURITY_PREFIXES = ("CASH:", "DERIV:")
 
 _DAILY = "daily"
 _QUARTERLY = "quarterly"
+
+#: Honest dating note on a quarterly event: a partial top-holdings list only
+#: reveals that the addition happened between the two consecutive disclosures.
+_QUARTERLY_WINDOW_NOTE = (
+    "the trade happened somewhere in the quarter between the previous and current "
+    "quarterly disclosure; exact trade date unknown"
+)
 
 #: Columns identifying one portfolio version in both tables.
 _VERSION_KEYS = ("fund_ticker", "source_id", "as_of_date", "file_version", "raw_file_sha256")
@@ -380,6 +392,7 @@ def _event(
         "weight_after": weight_after,
         "delta": weight_after - weight_before,
         "source_kind": source_kind,
+        "window_note": _QUARTERLY_WINDOW_NOTE if source_kind == _QUARTERLY else None,
     }
 
 
