@@ -10,7 +10,12 @@ bond keys (issue #231) are all in.
 
 from __future__ import annotations
 
-from etfh.secmaster.bondkey import BondKey, bond_key, parse_bond_name
+from etfh.secmaster.bondkey import (
+    BondKey,
+    bond_key,
+    bond_key_proposals,
+    parse_bond_name,
+)
 from etfh.secmaster.identifiers import (
     composite_code,
     cusip_is_valid,
@@ -38,6 +43,7 @@ __all__ = [
     "Override",
     "SecurityMaster",
     "bond_key",
+    "bond_key_proposals",
     "composite_code",
     "cusip_is_valid",
     "cusip_to_isin",

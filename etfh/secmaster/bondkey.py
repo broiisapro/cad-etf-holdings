@@ -24,13 +24,32 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, InvalidOperation
 
-from etfh.secmaster.names import normalize_name
+import polars as pl
+
+from etfh.secmaster.names import (
+    _aggregate_unmatched,
+    infer_kind,
+    normalize_name,
+)
 
 __all__ = [
     "BondKey",
     "bond_key",
+    "bond_key_proposals",
     "parse_bond_name",
 ]
+
+_PROPOSAL_SCHEMA = {
+    "normalized_name": pl.String,
+    "example_name": pl.String,
+    "country": pl.String,
+    "n_funds": pl.Int64,
+    "total_weight": pl.Float64,
+    "candidate_security_id": pl.String,
+    "candidate_name": pl.String,
+    "score": pl.Float64,
+    "confidence": pl.String,
+}
 
 # A printed coupon such as "4.5%", "4.50 %" or "6.100%". The lookbehind keeps
 # digits that are part of a longer number from being read as a coupon.
@@ -152,6 +171,78 @@ def bond_key(name: str | None) -> str | None:
     return parsed.key if parsed is not None else None
 
 
+def bond_key_proposals(
+    unmatched: pl.DataFrame,
+    reference: pl.DataFrame,
+) -> pl.DataFrame:
+    """Propose identifier-backed securities for unmatched bond names (D8, D54).
+
+    ``unmatched`` needs ``security_name`` (with optional ``fund_ticker``,
+    ``weight`` and ``country`` used for the aggregate columns) and
+    ``reference`` is the output of
+    :func:`etfh.secmaster.names.reference_names`, so candidates are only rows
+    whose own identifier (ISIN, CUSIP or MIC+ticker) backs their security id.
+    Matching is exact on the normalized issuer, coupon and maturity key.
+
+    One row per (unmatched normalized name, candidate security id):
+
+    * ``exact`` at score 100 when exactly one identifier-backed security id
+      answers to the bond key;
+    * ``fuzzy`` at score 100 for every id when the key answers to several
+      security ids — the rows show the ambiguity and cannot be approved by
+      confidence class.
+
+    Names whose bond key cannot be parsed, or whose key matches nothing, have no
+    proposal. The output uses the same columns and sort order as
+    :func:`etfh.secmaster.names.name_proposals`; nothing is applied here.
+    """
+    if "security_name" not in unmatched.columns:
+        raise ValueError("unmatched frame has no security_name column")
+    missing = [
+        column for column in ("security_id", "example_name") if column not in reference.columns
+    ]
+    if missing:
+        raise ValueError(f"reference frame is missing columns: {', '.join(missing)}")
+
+    summaries = _aggregate_unmatched(unmatched)
+    keys_by_name = _unmatched_bond_keys(unmatched)
+    known = _reference_bond_index(reference)
+    if not summaries or not keys_by_name or not known:
+        return pl.DataFrame(schema=_PROPOSAL_SCHEMA)
+
+    rows: list[dict[str, object]] = []
+    for normalized_name, summary in summaries.items():
+        key = keys_by_name.get(normalized_name)
+        if key is None:
+            continue
+        candidates = known.get(key)
+        if not candidates:
+            continue
+        unique_ids = sorted(candidates)
+        confidence = "exact" if len(unique_ids) == 1 else "fuzzy"
+        for security_id in unique_ids:
+            rows.append(
+                {
+                    "normalized_name": summary.normalized_name,
+                    "example_name": summary.example_name,
+                    "country": summary.country,
+                    "n_funds": summary.n_funds,
+                    "total_weight": summary.total_weight,
+                    "candidate_security_id": security_id,
+                    "candidate_name": candidates[security_id],
+                    "score": 100.0,
+                    "confidence": confidence,
+                }
+            )
+    if not rows:
+        return pl.DataFrame(schema=_PROPOSAL_SCHEMA)
+    return pl.DataFrame(rows, schema=_PROPOSAL_SCHEMA).sort(
+        ["total_weight", "normalized_name", "score", "candidate_security_id"],
+        descending=[True, False, True, False],
+        nulls_last=True,
+    )
+
+
 def _normalize_coupon(raw: str) -> str | None:
     try:
         value = Decimal(raw)
@@ -204,3 +295,40 @@ def _normalize_issuer(raw: str) -> str | None:
     if not normalized:
         return None
     return _ISSUER_ALIASES.get(normalized, normalized)
+
+
+def _unmatched_bond_keys(unmatched: pl.DataFrame) -> dict[str, BondKey]:
+    """Map each unmatched normalized name to its unique parsed bond key."""
+    keys: dict[str, set[BondKey]] = {}
+    for raw_name in unmatched["security_name"].to_list():
+        if not raw_name or not str(raw_name).strip():
+            continue
+        name = str(raw_name).strip()
+        parsed = parse_bond_name(name)
+        if parsed is None:
+            continue
+        normalized = normalize_name(name, kind=infer_kind(name))
+        if not normalized:
+            continue
+        keys.setdefault(normalized, set()).add(parsed)
+    return {name: next(iter(found)) for name, found in keys.items() if len(found) == 1}
+
+
+def _reference_bond_index(reference: pl.DataFrame) -> dict[BondKey, dict[str, str]]:
+    """Index identifier-backed reference names by their parsed bond key."""
+    index: dict[BondKey, dict[str, str]] = {}
+    frame = reference.select("security_id", "example_name").unique()
+    for security_id, example_name in frame.iter_rows():
+        if security_id is None or example_name is None:
+            continue
+        security_id = str(security_id)
+        if security_id.startswith(("CASH:", "DERIV:")):
+            continue
+        parsed = parse_bond_name(str(example_name))
+        if parsed is None:
+            continue
+        by_id = index.setdefault(parsed, {})
+        previous = by_id.get(security_id)
+        name = str(example_name)
+        by_id[security_id] = name if previous is None else min(previous, name)
+    return index
