@@ -64,11 +64,13 @@ printf '%s\\n' "$*" >> "$ETFH_TEST_ETFH_LOG"
 command="${1:-}"
 shift || true
 day=""
+kind=""
 raw=""
 out=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --date) day="${2:-}"; shift 2 ;;
+        --kind) kind="${2:-}"; shift 2 ;;
         --raw) raw="${2:-}"; shift 2 ;;
         --out) out="${2:-}"; shift 2 ;;
         *) shift ;;
@@ -76,9 +78,20 @@ while [ "$#" -gt 0 ]; do
 done
 case "$command" in
     collect)
+        if [ "$kind" = "quarterly" ]; then
+            # What the data repository already held when the quarterly pass began.
+            git -C "$raw/.." ls-tree -r --name-only origin/main > "$ETFH_TEST_PUSHED_LOG"
+            mkdir -p "$raw/synthetic/SYNQ/$day" "$raw/../.etfh"
+            printf 'fake disclosure\\n' > "$raw/synthetic/SYNQ/$day/20261023T130000Z.pdf"
+            printf '{"sha256": "fake"}\\n' > "$raw/synthetic/SYNQ/$day/20261023T130000Z.meta.json"
+            printf '{"checks": {}}\\n' > "$raw/../.etfh/quarterly_checks.json"
+            exit "${ETFH_TEST_QUARTERLY_EXIT:-0}"
+        fi
+        printf '%s' "${ETFH_TEST_DAILY_OUTPUT-}"
         mkdir -p "$raw/synthetic/SYNA/$day"
         printf 'fake holdings\\n' > "$raw/synthetic/SYNA/$day/20261023T120000Z.csv"
         printf '{"sha256": "fake"}\\n' > "$raw/synthetic/SYNA/$day/20261023T120000Z.meta.json"
+        exit "${ETFH_TEST_DAILY_EXIT:-0}"
         ;;
     collect-aum)
         ;;
@@ -113,6 +126,7 @@ class Sandbox:
     summary: Path
     uv_log: Path
     etfh_log: Path
+    pushed_log: Path
 
     @property
     def raw(self) -> Path:
@@ -145,12 +159,14 @@ def _git(*args: str, cwd: Path) -> str:
 
 
 def _sandbox(tmp_path: Path) -> Sandbox:
+    tmp_path.mkdir(exist_ok=True)
     home = tmp_path / "home"
     repo = home / "repo"
     bin_dir = tmp_path / "bin"
     (repo / "ops").mkdir(parents=True)
     bin_dir.mkdir()
-    shutil.copy(OPS_DIR / "actions_collect.sh", repo / "ops" / "actions_collect.sh")
+    for name in ("actions_collect.sh", "collect_budget.sh"):
+        shutil.copy(OPS_DIR / name, repo / "ops" / name)
     _write_executable(bin_dir / "uv", _UV_SHIM)
     _write_executable(bin_dir / "etfh", _ETFH_SHIM)
     _write_executable(bin_dir / "python", _PYTHON_SHIM)
@@ -194,6 +210,7 @@ def _sandbox(tmp_path: Path) -> Sandbox:
         summary=tmp_path / "summary.md",
         uv_log=tmp_path / "uv.log",
         etfh_log=tmp_path / "etfh.log",
+        pushed_log=tmp_path / "pushed.log",
     )
 
 
@@ -205,6 +222,7 @@ def _run(
     build_exit: int = 0,
     drop: tuple[str, ...] = (),
     summary: bool = True,
+    extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run the script under ``env -i`` with only the values set below."""
     values = {
@@ -218,6 +236,7 @@ def _run(
         "ETFH_TEST_BIN": str(sandbox.bin_dir),
         "ETFH_TEST_UV_LOG": str(sandbox.uv_log),
         "ETFH_TEST_ETFH_LOG": str(sandbox.etfh_log),
+        "ETFH_TEST_PUSHED_LOG": str(sandbox.pushed_log),
         "ETFH_TEST_BUILD_EXIT": str(build_exit),
         "ETFH_TEST_QA_EXIT": str(qa_exit),
         "ETFH_TEST_QA_MARKDOWN": _QA_MARKDOWN,
@@ -227,6 +246,7 @@ def _run(
     }
     if summary:
         values["GITHUB_STEP_SUMMARY"] = str(sandbox.summary)
+    values.update(extra_env or {})
     for name in drop:
         values.pop(name, None)
     env_args = [f"{name}={value}" for name, value in values.items()]
@@ -272,8 +292,10 @@ def test_collects_verifies_pushes_builds_and_reports_in_order(tmp_path: Path) ->
     data = sandbox.data
     runner = sandbox.runner_temp
     assert _uv_calls(sandbox) == [
-        f"run etfh collect --date {_DAY} --raw {data}/raw",
+        f"run etfh collect --kind daily --max-minutes 25 --date {_DAY} --raw {data}/raw",
         f"run etfh collect-aum --date {_DAY} --raw {data}/raw",
+        f"run python -m etfh.rawcheck verify {data}/raw",
+        f"run etfh collect --kind quarterly --max-minutes 27 --date {_DAY} --raw {data}/raw",
         f"run python -m etfh.rawcheck verify {data}/raw",
         f"run etfh build --raw {data}/raw --out {runner}/build",
         f"run etfh qa --db {runner}/build/etfh.duckdb --format markdown",
@@ -283,7 +305,10 @@ def test_collects_verifies_pushes_builds_and_reports_in_order(tmp_path: Path) ->
     tracked = _git("ls-tree", "-r", "--name-only", "main", cwd=sandbox.origin).splitlines()
     assert f"raw/synthetic/SYNA/{_DAY}/20261023T120000Z.csv" in tracked
     assert f"raw/synthetic/SYNA/{_DAY}/20261023T120000Z.meta.json" in tracked
-    assert _git("log", "-1", "--format=%s", "main", cwd=sandbox.origin) == f"data: collect {_DAY}"
+    assert _git("log", "-2", "--format=%s", "main", cwd=sandbox.origin).splitlines() == [
+        f"data: collect quarterly {_DAY}",
+        f"data: collect {_DAY}",
+    ]
     assert _git("log", "-1", "--format=%an|%ae|%cn|%ce", "main", cwd=sandbox.origin) == (
         f"{_GIT_NAME}|{_GIT_EMAIL}|{_GIT_NAME}|{_GIT_EMAIL}"
     )
@@ -302,6 +327,39 @@ def test_collects_verifies_pushes_builds_and_reports_in_order(tmp_path: Path) ->
     aggregates = runner / "aggregates" / "concentration.csv"
     assert aggregates.is_file()
     assert "SYNA" in aggregates.read_text(encoding="utf-8")
+
+
+def test_daily_files_are_pushed_before_the_quarterly_pass(tmp_path: Path) -> None:
+    sandbox = _sandbox(tmp_path)
+    result = _run(sandbox)
+    assert result.returncode == 0, result.stderr
+    pushed = sandbox.pushed_log.read_text(encoding="utf-8").splitlines()
+    assert f"raw/synthetic/SYNA/{_DAY}/20261023T120000Z.csv" in pushed
+    assert not any("SYNQ" in path for path in pushed)
+    tracked = _git("ls-tree", "-r", "--name-only", "main", cwd=sandbox.origin).splitlines()
+    assert f"raw/synthetic/SYNQ/{_DAY}/20261023T130000Z.pdf" in tracked
+    # The last-check dates travel with the data store, not with the runner.
+    assert ".etfh/quarterly_checks.json" in tracked
+
+
+def test_a_failed_collector_still_pushes_and_turns_the_run_red(tmp_path: Path) -> None:
+    for name in ("ETFH_TEST_DAILY_EXIT", "ETFH_TEST_QUARTERLY_EXIT"):
+        sandbox = _sandbox(tmp_path / name)
+        result = _run(sandbox, extra_env={name: "1"})
+        assert result.returncode == 1, name
+        assert "::error::collection step(s) failed" in result.stdout
+        tracked = _git("ls-tree", "-r", "--name-only", "main", cwd=sandbox.origin).splitlines()
+        assert f"raw/synthetic/SYNA/{_DAY}/20261023T120000Z.csv" in tracked
+        assert any(call.startswith("run etfh export") for call in _uv_calls(sandbox))
+
+
+def test_a_daily_pass_that_ran_out_of_time_is_reported(tmp_path: Path) -> None:
+    sandbox = _sandbox(tmp_path)
+    line = "stopped: time budget of 25 min used up; 3 daily fund(s) left\n"
+    result = _run(sandbox, extra_env={"ETFH_TEST_DAILY_OUTPUT": line})
+    assert result.returncode == 1
+    assert "collect-daily exited early (time budget)" in result.stderr
+    assert "::error::collection step(s) failed" in result.stdout
 
 
 def test_qa_exit_status_is_propagated_after_the_push(tmp_path: Path) -> None:
@@ -395,7 +453,7 @@ def test_omitting_the_date_uses_the_toronto_today(tmp_path: Path) -> None:
     result = _run(sandbox, date=None)
     assert result.returncode == 0, result.stderr
     subject = _git("log", "-1", "--format=%s", "main", cwd=sandbox.origin)
-    assert re.fullmatch(r"data: collect \d{4}-\d{2}-\d{2}", subject)
+    assert re.fullmatch(r"data: collect quarterly \d{4}-\d{2}-\d{2}", subject)
 
 
 def test_without_a_job_summary_the_report_goes_to_stdout(tmp_path: Path) -> None:
