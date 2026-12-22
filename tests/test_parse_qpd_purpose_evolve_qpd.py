@@ -21,6 +21,7 @@ from tests._qpd_helpers import (
     qpd_fund,
     raw_file_for_pdf,
     write_evolve_lookalike,
+    write_evolve_wrapped_lookalike,
     write_purpose_lookalike,
     write_purpose_options_lookalike,
     write_purpose_overweight_lookalike,
@@ -194,6 +195,28 @@ def test_evolve_lookalike_parses(tmp_path: Path) -> None:
     assert "Information Technology" not in names
     assert _stated_total(parsed.notes) == pytest.approx(0.468)
     assert round(float(parsed.frame["weight"].sum()), 4) == 0.468
+
+
+@pytest.mark.parametrize("heading", ["Top 25 Positions", "All Positions"])
+def test_evolve_wrapped_names_keep_their_tail(tmp_path: Path, heading: str) -> None:
+    """A name's last word on its own line is not a sector heading."""
+    parsed = QpdPdfParser().parse(
+        raw_file_for_pdf(
+            write_evolve_wrapped_lookalike(tmp_path / "evolve_wrapped.pdf", heading=heading),
+            source_id="evolve_qpd",
+            fund_ticker="EVW",
+            issuer="evolve",
+        )
+    )
+    ParsedHoldings.validate(parsed.frame)
+    assert parsed.frame["security_name"].to_list() == [
+        "Northwind Materials Inc",
+        "Foxglove NASDAQ Technology Enhanced Yield Index ETF",
+        "Actions Privilegiees Quarrystone Energie Inc",
+        "Birchwood Timber Corp",
+    ]
+    assert parsed.frame["sector"].unique().to_list() == ["Unknown"]
+    assert float(parsed.frame["weight"].sum()) == pytest.approx(_stated_total(parsed.notes))
 
 
 def test_evolve_numeric_name_suffix_is_not_read_as_a_weight(tmp_path: Path) -> None:

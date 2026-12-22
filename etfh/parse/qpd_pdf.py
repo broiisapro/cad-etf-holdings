@@ -24,10 +24,11 @@ One layout detail is worth stating up front. Some issuers (Global X) list the
 fund's complete portfolio under "Top Holdings" rather than a top-N selection.
 That list holds gross assets, while the document's asset mix prints a separate
 balancing line ("Other Assets less Liabilities") before the stated 100.00%
-total. Such a list sums to 100% plus that line, so the rule carries the
-printed balancing line into the frame as an ``other`` row: the file then ties
-exactly to the total the document states. A numbered "top N holdings" table is
-a selection and never gets the line.
+total, and a currency-hedged fund prints its "Currency Forward Hedge" there
+too. Such a list sums to 100% minus those lines, so the rule carries each
+printed line the list leaves out into the frame: the file then ties exactly to
+the total the document states. A numbered "top N holdings" table is a selection
+and never gets the lines.
 """
 
 from __future__ import annotations
@@ -180,6 +181,10 @@ class QpdRules:
     column_scope: str = "both"
     column_split: float = 0.0
     x_tolerance: float = 3.0
+    # Points by which the baselines of one printed row may differ. Some
+    # documents set the weight, the name and a superscript note mark of the
+    # same row a fraction of a point apart; 0 keeps every baseline separate.
+    line_tolerance: float = 0.0
     orphan_weight_join: bool = False
     section_start_patterns: tuple[str, ...] = ()
     section_end_patterns: tuple[str, ...] = ()
@@ -187,11 +192,11 @@ class QpdRules:
     name_cleanup_patterns: tuple[str, ...] = ()
     partial_section_pattern: str = ""
     stated_total_applies_to_partial: bool = True
-    # Named groups ``name`` and ``value`` for a balancing portfolio line the
+    # Named groups ``name`` and ``value``, one pattern per portfolio line the
     # issuer prints outside the holdings table ("Other Assets less
-    # Liabilities  -0.94%"). It is carried into the frame as an ``other`` row
-    # when the holdings section is a complete list, so the file ties to the
-    # document's stated total; a "top N" section never gets it.
+    # Liabilities  -0.94%"). Each line is carried into the frame when the
+    # holdings section is a complete list that does not hold it already, so the
+    # file ties to the document's stated total; a "top N" section never gets it.
     balance_line_patterns: tuple[str, ...] = ()
     table_settings: dict[str, Any] | None = None
 
@@ -232,32 +237,54 @@ VANGUARD_RULES = replace(
     ),
 )
 
+# Global X prints an asset mix, a sector mix and then the holdings, each with a
+# right-aligned percent column. A long name wraps above the line that carries
+# its weight, a fund that holds one leveraged or hedged position prints it
+# above 100%, and "Long Positions"/"Short Positions" are captions, not sectors.
+# The swap-based funds add a second list with the *index* constituents ("Top 25
+# Securities", "Top Securities", "Top Security"); the fund does not hold those,
+# so the section ends there.
 GLOBALX_RULES = replace(
     DEFAULT_RULES,
     name="globalx_ca",
+    wrapped_names=True,
+    max_weight_percent=200.0,
+    sector_grouping=False,
+    line_tolerance=2.5,
     section_start_patterns=(r"^top\s+(?:\d+\s+)?holdings\b",),
     partial_section_pattern=r"^top\s+\d+\s+holdings\b",
     stated_total_applies_to_partial=False,
     section_end_patterns=(
-        r"^top\s+\d+\s+securities\b",
-        r"^the\s+summary\s+of\s+investment\b",
+        r"^top\s+(?:\d+\s+)?securit(?:y|ies)\b",
+        # Some documents lose the spaces of this footer in extraction.
+        r"^the\s*summar(?:y|ies)\s*of\s*investment",
+    ),
+    skip_patterns=(
+        r"^(?:long|short)\s+positions$",
+        r"^\*",
+        r"^\(\d+\)",
+        *DEFAULT_RULES.skip_patterns,
     ),
     ignored_segment_patterns=(
         r"^\$\s*[\d,]+",
         r"^\(notional\b",
     ),
     name_cleanup_patterns=(
-        r"\s*\(notional\s+value\s*$",
-        r"\s*\(notional\s+value\s+[^)]*\)(?:\(\d+\))?",
+        r"\s*\((?:net\s+)?notional\s+value\s*$",
+        r"\s*\((?:net\s+)?notional\s+value\s+[^)]*\)(?:\s*\(\d+\))?",
     ),
     total_patterns=(
-        r"\$\s*[\d,]+\s+([<>]?\s*-?\d[\d\s.,]*\s*%)",
+        # Some documents print the amount with a gap after its first digits
+        # ("$ 5 ,489,487,478 100.00%"), so spaces are allowed inside it.
+        r"\$[ \t]*\d[\d, \t]*[ \t]([<>]?[ \t]*-?\d{1,3}(?:\.\d+)?[ \t]*%)",
         *DEFAULT_RULES.total_patterns,
     ),
     # A complete "Top Holdings" list holds gross assets and stops short of the
-    # balancing line the asset mix prints above it, so the two only agree once
-    # that line is carried too (older and current quarters alike).
+    # lines only the asset mix prints above it, so the two only agree once
+    # those are carried too (older and current quarters alike).
     balance_line_patterns=(
+        r"^(?P<name>currency\s+forward\s+hedge)\b[^\n]*?"
+        r"(?P<value>\(?\s*-?\d[\d,.]*\s*%\)?)\s*$",
         r"^(?P<name>other\s+assets?\s+less\s+liabilities)\b[^\n]*?"
         r"(?P<value>\(?\s*-?\d[\d,.]*\s*%\)?)\s*$",
     ),
@@ -311,15 +338,22 @@ PURPOSE_RULES = replace(
 # Evolve prints the Top 25 Positions on the left and a small sector mix on
 # the right; the listed holdings' total ("Total 97.46%") is only printed at
 # the foot of the left column, so the total pattern anchors at a line start
-# and the extraction is scoped to the left column.
+# and the extraction is scoped to the left column. A long name wraps below the
+# line that carries its weight, so the wrapped-name pass joins the tail; the
+# table is scoped to its heading ("Top 25 Positions" or "All Positions") and
+# ends at the footer, whose lines must never be joined to the last name.
 EVOLVE_RULES = replace(
     DEFAULT_RULES,
     name="evolve",
     column_scope="left",
     column_split=348.0,
+    wrapped_names=True,
+    max_weight_percent=200.0,
+    sector_grouping=False,
+    section_start_patterns=(r"^(?:top\s+\d+|all)\s+positions\b",),
+    section_end_patterns=(r"^the\s+summary\s+of\s+investment\b",),
     skip_patterns=(
         r"^value$",
-        r"^top\s+25\s+positions\b",
         *DEFAULT_RULES.skip_patterns,
     ),
     total_patterns=(
@@ -510,17 +544,19 @@ def _stated_total(text: str, rules: QpdRules) -> float | None:
     return None
 
 
-def _balance_row(text: str, rules: QpdRules) -> _Row | None:
-    """The balancing asset line the issuer prints outside the holdings table.
+def _balance_rows(text: str, rules: QpdRules) -> list[_Row]:
+    """The portfolio lines the issuer prints outside the holdings table.
 
-    Global X prints "Other Assets less Liabilities" in the asset mix, just
-    above the stated 100.00% total, and then lists the whole portfolio under an
-    unnumbered "Top Holdings" heading. The list holds gross assets, so it sums
-    to 100% plus that line; carrying the line as an ``other`` row is what makes
-    the parsed total equal the document's stated total. The last printed line
-    wins, matching the total at the foot of the mix table. The value is always
-    the line's own percent, never an amount read from another column.
+    Global X prints "Other Assets less Liabilities", and for a hedged fund
+    "Currency Forward Hedge", in the asset mix just above the stated 100.00%
+    total, and then lists the rest of the portfolio under an unnumbered "Top
+    Holdings" heading. The list alone therefore misses the total by exactly
+    those lines; carrying them is what makes the parsed total equal the stated
+    one. The last printed line wins, matching the total at the foot of the mix
+    table. The value is always the line's own percent, never an amount read
+    from another column.
     """
+    rows: list[_Row] = []
     for pattern in rules.balance_line_patterns:
         matches = list(re.finditer(pattern, text, re.IGNORECASE | re.MULTILINE))
         if not matches:
@@ -529,13 +565,15 @@ def _balance_row(text: str, rules: QpdRules) -> _Row | None:
         value = _number_value(match.group("value"))
         if value is None:
             continue
-        return _Row(
-            name=_clean(match.group("name")),
-            weight=value,
-            sector="Unknown",
-            decimals=_decimal_places(match.group("value")),
+        rows.append(
+            _Row(
+                name=_clean(match.group("name")),
+                weight=value,
+                sector="Unknown",
+                decimals=_decimal_places(match.group("value")),
+            )
         )
-    return None
+    return rows
 
 
 def _date_from_text(text: str, patterns: Sequence[str]) -> date | None:
@@ -732,15 +770,29 @@ def _group_page_lines(page: Any, gap: float) -> list[list[_Segment]]:
     return _group_words(words, gap)
 
 
-def _group_words(words: Sequence[dict[str, Any]], gap: float) -> list[list[_Segment]]:
-    """Group positioned words into lines and split each line into segments."""
+def _group_words(
+    words: Sequence[dict[str, Any]], gap: float, line_tolerance: float = 0.0
+) -> list[list[_Segment]]:
+    """Group positioned words into lines and split each line into segments.
+
+    Baselines within ``line_tolerance`` of the one above belong to the same
+    printed row; the tolerance must stay well below the row pitch.
+    """
     lines: dict[float, list[dict[str, Any]]] = {}
     for word in words:
         top = round(float(word["top"]), 1)
         lines.setdefault(top, []).append(word)
     grouped: list[list[_Segment]] = []
+    row: list[dict[str, Any]] = []
+    previous: float | None = None
     for top in sorted(lines):
-        grouped.append(_segments_from_words(lines[top], gap))
+        if previous is not None and top - previous > line_tolerance:
+            grouped.append(_segments_from_words(row, gap))
+            row = []
+        row.extend(lines[top])
+        previous = top
+    if row:
+        grouped.append(_segments_from_words(row, gap))
     return grouped
 
 
@@ -754,16 +806,16 @@ def _lines_from_page(page: Any, rules: QpdRules) -> list[list[_Segment]]:
         split = rules.column_split if rules.column_split > 0 else float(page.width) / 2.0
         want_right = rules.column_scope == "right"
         selected = [word for word in words if (float(word["x0"]) >= split) is want_right]
-        return _group_words(selected, rules.column_gap)
+        return _group_words(selected, rules.column_gap, rules.line_tolerance)
     if not rules.two_column:
-        return _group_words(words, rules.column_gap)
+        return _group_words(words, rules.column_gap, rules.line_tolerance)
     if not words:
         return []
     midpoint = float(page.width) / 2.0
     grouped: list[list[_Segment]] = []
     for side in (False, True):
         selected = [word for word in words if (float(word["x0"]) >= midpoint) is side]
-        grouped.extend(_group_words(selected, rules.column_gap))
+        grouped.extend(_group_words(selected, rules.column_gap, rules.line_tolerance))
     return grouped
 
 
@@ -969,6 +1021,32 @@ def _wrapped_rows(
     ]
 
 
+def _matches_any(text: str, patterns: Sequence[str]) -> bool:
+    return any(re.search(pattern, text, re.IGNORECASE) for pattern in patterns)
+
+
+def _section_lines(
+    lines: Sequence[Sequence[_Segment]], rules: QpdRules
+) -> list[Sequence[_Segment]]:
+    """The lines between a section start and the next section end.
+
+    The weight column is measured on these lines only: another table on the
+    same page (an asset mix, an index constituent list) may print its numbers
+    at a different right edge.
+    """
+    active = not rules.section_start_patterns
+    selected: list[Sequence[_Segment]] = []
+    for segments in lines:
+        text = _line_text(segments)
+        if _matches_any(text, rules.section_start_patterns):
+            active = True
+        elif active and _matches_any(text, rules.section_end_patterns):
+            active = False
+        elif active:
+            selected.append(segments)
+    return selected
+
+
 def _rows_from_lines(lines: Sequence[Sequence[_Segment]], rules: QpdRules) -> _Extraction:
     rows: list[_Row] = []
     sector: str | None = None
@@ -976,18 +1054,17 @@ def _rows_from_lines(lines: Sequence[Sequence[_Segment]], rules: QpdRules) -> _E
     active = not rules.section_start_patterns
     if rules.orphan_weight_join:
         lines = _join_orphan_weights(lines, rules)
-    weight_column = _weight_column_x1(lines, rules) if rules.wrapped_names else None
+    section = _section_lines(lines, rules) if rules.wrapped_names else []
+    weight_column = _weight_column_x1(section, rules)
     weight_tops = (
-        _weight_line_tops(lines, weight_column, rules) if weight_column is not None else []
+        _weight_line_tops(section, weight_column, rules) if weight_column is not None else []
     )
     pending_parts: list[str] = []
     for index, segments in enumerate(lines):
         text = _line_text(segments)
         if not text:
             continue
-        if rules.section_start_patterns and any(
-            re.search(pattern, text, re.IGNORECASE) for pattern in rules.section_start_patterns
-        ):
+        if _matches_any(text, rules.section_start_patterns):
             active = True
             sector = None
             pending_parts = []
@@ -996,9 +1073,7 @@ def _rows_from_lines(lines: Sequence[Sequence[_Segment]], rules: QpdRules) -> _E
             ):
                 partial_section = True
             continue
-        if active and any(
-            re.search(pattern, text, re.IGNORECASE) for pattern in rules.section_end_patterns
-        ):
+        if active and _matches_any(text, rules.section_end_patterns):
             active = False
             pending_parts = []
             continue
@@ -1182,11 +1257,15 @@ class QpdPdfParser:
         if stated_total is None and not omit_stated_total:
             raise QpdPdfError(f"{raw.path}: no stated total found")
         if rules.balance_line_patterns and not partial:
-            balance = _balance_row(text, rules)
-            if balance is not None and not any(
-                _clean(row.name).casefold() == balance.name.casefold() for row in rows
-            ):
-                rows = [*rows, balance]
+            listed = {_clean(row.name).rstrip("* ").casefold() for row in rows}
+            rows = [
+                *rows,
+                *(
+                    line
+                    for line in _balance_rows(text, rules)
+                    if line.name.casefold() not in listed
+                ),
+            ]
 
         names: list[str] = []
         raw_weights: list[float] = []
