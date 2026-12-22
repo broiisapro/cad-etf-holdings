@@ -36,6 +36,7 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
+      issues: write
     steps:
       - name: Check the required configuration
         # Fails before any checkout or fetch so a missing variable is a clear
@@ -76,6 +77,12 @@ jobs:
           path: data
           ssh-key: ${{ secrets.ETFH_DATA_DEPLOY_KEY }}
 
+      - name: Check the collection date is fresh
+        # A weekday run fails with a clear message when the newest date in the
+        # data repository is more than 4 calendar days old (or missing), so a
+        # stalled collection turns the job red and opens the ops alert.
+        run: ops/check_staleness.sh data
+
       - name: Collect, verify, push and rebuild
         # ops/actions_collect.sh commits the new raw files with the human's
         # identity through `git -c` (D81) and pushes them before the build, so
@@ -98,3 +105,18 @@ jobs:
           path: ${{ runner.temp }}/aggregates
           retention-days: 30
           if-no-files-found: warn
+
+      - name: Open or update the failure alert
+        # Issues write is granted to this job only for the alert bookkeeping.
+        if: failure()
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: ops/alert_issue.sh open collect "Scheduled collection is failing" "$RUN_URL"
+
+      - name: Close the failure alert on recovery
+        if: success()
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: ops/alert_issue.sh close collect "Scheduled collection is failing" "$RUN_URL"

@@ -208,7 +208,7 @@ def test_build_job_is_gated_behind_the_pages_switch() -> None:
 
     assert build["if"] == "vars.ETFH_PAGES == 'true'"
     assert build["runs-on"] == "ubuntu-latest"
-    assert build["permissions"] == {"contents": "read"}
+    assert build["permissions"] == {"contents": "read", "issues": "write"}
 
 
 def test_uv_and_python_are_installed_exactly_as_in_ci() -> None:
