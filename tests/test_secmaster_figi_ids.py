@@ -6,6 +6,7 @@ fake clock keeps the rate limiter from sleeping.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import date
 from pathlib import Path
@@ -669,3 +670,96 @@ def test_build_with_an_explicit_figi_none_master_matches_the_default_build(
         default_bytes = (default_out / "parquet" / f"{name}.parquet").read_bytes()
         explicit_bytes = (explicit_out / "parquet" / f"{name}.parquet").read_bytes()
         assert default_bytes == explicit_bytes, name
+
+
+def test_build_with_new_and_old_cache_formats_is_byte_identical(
+    tmp_path: Path, fake_clock: FakeClock
+) -> None:
+    """Cached listing rows never change the chosen composites or build bytes."""
+
+    def responder(request: httpx.Request) -> httpx.Response:
+        entries = []
+        for job in json.loads(request.content):
+            digest = hashlib.sha1(
+                f"{job['idType']}:{job['idValue']}".encode(),
+                usedforsecurity=False,
+            ).hexdigest()
+            composite = f"BBG{digest[:10].upper()}"
+            if job["idType"] == "ID_ISIN":
+                country = job["idValue"][:2]
+                entries.append(
+                    {
+                        "data": [
+                            {
+                                "ticker": "ALT",
+                                "exchCode": "US",
+                                "compositeFIGI": f"{composite}US",
+                                "marketSector": "Equity",
+                                "securityType": "Common Stock",
+                            },
+                            {
+                                "ticker": "HOME",
+                                "exchCode": "CN" if country == "CA" else "US",
+                                "compositeFIGI": composite,
+                                "marketSector": "Equity",
+                                "securityType": "Common Stock",
+                            },
+                        ]
+                    }
+                )
+            else:
+                entries.append(
+                    {
+                        "data": [
+                            {
+                                "ticker": job["idValue"],
+                                "exchCode": "CN" if job.get("micCode") == "XTSE" else "US",
+                                "compositeFIGI": composite,
+                                "marketSector": "Equity",
+                                "securityType": "Common Stock",
+                            }
+                        ]
+                    }
+                )
+        return httpx.Response(200, json=entries)
+
+    new_cache = tmp_path / "new-cache"
+    new_lookup = FigiLookup(
+        new_cache,
+        transport=httpx.MockTransport(responder),
+        clock=fake_clock.time,
+        sleep=fake_clock.sleep,
+    )
+    new_out = tmp_path / "new-out"
+    new_result = build(RAW_SYNTHETIC, new_out, figi=new_lookup)
+    assert new_result.n_figi > 0
+    new_files = sorted(new_cache.glob("*.json"))
+    assert new_files
+    assert any(json.loads(path.read_text(encoding="utf-8"))["listings"] for path in new_files)
+
+    old_cache = tmp_path / "old-cache"
+    old_cache.mkdir()
+    for path in new_files:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload.pop("listings")
+        (old_cache / path.name).write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+    old_lookup = FigiLookup(
+        old_cache,
+        transport=httpx.MockTransport(
+            lambda request: pytest.fail(f"unexpected request: {request.url}")
+        ),
+        clock=fake_clock.time,
+        sleep=fake_clock.sleep,
+    )
+    old_out = tmp_path / "old-out"
+    old_result = build(RAW_SYNTHETIC, old_out, figi=old_lookup)
+    assert old_result.n_figi == new_result.n_figi
+    assert old_lookup.requests_made == 0
+    assert old_lookup.cache_hits > 0
+    new_parquet = sorted(path.name for path in (new_out / "parquet").glob("*.parquet"))
+    old_parquet = sorted(path.name for path in (old_out / "parquet").glob("*.parquet"))
+    assert new_parquet == old_parquet
+    for name in new_parquet:
+        assert (new_out / "parquet" / name).read_bytes() == (
+            old_out / "parquet" / name
+        ).read_bytes(), name

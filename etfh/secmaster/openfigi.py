@@ -29,6 +29,10 @@ The lookup is optional enrichment, off by default: nothing constructs a
 :class:`~etfh.secmaster.resolve.SecurityMaster`. Lookups are cached on disk
 keyed by ``(idType, value, micCode, exchCode)``, and every network call goes
 through an ``httpx`` transport that tests replace with ``httpx.MockTransport``.
+Each cache entry also stores every listing row of the mapping answer
+(``listings``: ticker, exchange code, composite FIGI, market sector and
+security type) next to the chosen composite. Cache files written before the
+``listings`` key existed stay readable unchanged and yield no listings.
 """
 
 from __future__ import annotations
@@ -39,12 +43,13 @@ import os
 import re
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-__all__ = ["FigiLookup"]
+__all__ = ["FigiLookup", "Listing"]
 
 _URL = "https://api.openfigi.com/v3/mapping"
 _WINDOW_SECONDS = 60.0
@@ -80,6 +85,22 @@ _HOME_MARKET_CODES: dict[str, str] = {
     "SE": "SS",
     "US": "US",
 }
+
+
+@dataclass(frozen=True, slots=True)
+class Listing:
+    """One listing row of an OpenFIGI mapping answer.
+
+    ``ticker`` and ``exch_code`` name the venue listing; ``composite_figi``,
+    ``market_sector`` and ``security_type`` are stored with it. A field the
+    answer omitted is ``None``.
+    """
+
+    ticker: str | None
+    exch_code: str | None
+    composite_figi: str | None
+    market_sector: str | None
+    security_type: str | None
 
 
 class FigiLookup:
@@ -133,6 +154,52 @@ class FigiLookup:
         key = _key(id_type, value, mic, exch_code)
         return self.lookup_many([key])[key]
 
+    def listings_for(
+        self,
+        id_type: str,
+        value: str,
+        *,
+        mic: str | None = None,
+        exch_code: str | None = None,
+    ) -> tuple[Listing, ...]:
+        """Return the cached listing rows for one identifier, without network.
+
+        The cache is the only evidence: a missing, unreadable or old-format
+        (no ``listings`` key) entry yields an empty tuple, and no request is
+        ever made. With no venue filter the unfiltered entry (how ISIN answers
+        are cached) is read first; when there is none, cached venue-filtered
+        entries for the same ``(id_type, value)`` are merged in file order and
+        de-duplicated.
+        """
+        normalized_type = id_type.strip().upper()
+        normalized_value = value.strip().upper()
+        if mic is not None or exch_code is not None:
+            key = _key(id_type, value, mic, exch_code)
+            found, _, _, listings = self._read_cache(key)
+            return listings if found else ()
+        unfiltered = _key(id_type, value, None, None)
+        found, _, _, listings = self._read_cache(unfiltered)
+        if found:
+            return listings
+        merged: list[Listing] = []
+        seen: set[Listing] = set()
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{normalized_type}_{normalized_value}_")
+        for path in sorted(self.cache_dir.glob(f"{safe}*.json")):
+            entry = self._read_path(path)
+            if entry is None:
+                continue
+            stored_key, _, _, path_listings = entry
+            if (
+                stored_key[0].strip().upper() != normalized_type
+                or stored_key[1].strip().upper() != normalized_value
+            ):
+                continue
+            for listing in path_listings:
+                if listing not in seen:
+                    seen.add(listing)
+                    merged.append(listing)
+        return tuple(merged)
+
     def lookup_many(self, jobs: Sequence[CacheKey]) -> dict[CacheKey, str | None]:
         """Resolve many keys, batching cache misses into API requests.
 
@@ -152,7 +219,7 @@ class FigiLookup:
         results: dict[CacheKey, str | None] = {}
         pending: list[CacheKey] = []
         for key in keys:
-            found, cached, cached_ambiguous = self._read_cache(key)
+            found, cached, cached_ambiguous, _ = self._read_cache(key)
             if not found:
                 pending.append(key)
             else:
@@ -162,14 +229,19 @@ class FigiLookup:
                     self._record_ambiguous(key)
         for start in range(0, len(pending), self._jobs_per_request):
             batch = pending[start : start + self._jobs_per_request]
-            values, ambiguous, failed = self._fetch_batch(batch)
+            values, listings, ambiguous, failed = self._fetch_batch(batch)
             for key in batch:
                 if key in failed:
                     results[key] = None
                     continue
                 key_ambiguous = key in ambiguous
                 composite = values.get(key)
-                self._write_cache(key, composite, ambiguous=key_ambiguous)
+                self._write_cache(
+                    key,
+                    composite,
+                    ambiguous=key_ambiguous,
+                    listings=listings.get(key, ()),
+                )
                 if key_ambiguous:
                     self._record_ambiguous(key)
                 results[key] = composite
@@ -181,7 +253,12 @@ class FigiLookup:
 
     def _fetch_batch(
         self, batch: Sequence[CacheKey]
-    ) -> tuple[dict[CacheKey, str | None], set[CacheKey], set[CacheKey]]:
+    ) -> tuple[
+        dict[CacheKey, str | None],
+        dict[CacheKey, tuple[Listing, ...]],
+        set[CacheKey],
+        set[CacheKey],
+    ]:
         payload = []
         for id_type, value, mic, exch_code in batch:
             job: dict[str, str] = {"idType": id_type, "idValue": value}
@@ -207,26 +284,26 @@ class FigiLookup:
                 if attempt < self._max_attempts:
                     self._sleep(_backoff(attempt))
                     continue
-                return {}, set(), set(batch)
+                return {}, {}, set(), set(batch)
             self.requests_made += 1
             if response.status_code == 429:
                 if attempt < self._max_attempts:
                     self._sleep(_retry_after(response))
                     continue
-                return {}, set(), set(batch)
+                return {}, {}, set(), set(batch)
             if response.status_code >= 500:
                 if attempt < self._max_attempts:
                     self._sleep(_backoff(attempt))
                     continue
-                return {}, set(), set(batch)
+                return {}, {}, set(), set(batch)
             if response.status_code != 200:
-                return {}, set(), set(batch)
+                return {}, {}, set(), set(batch)
             parsed = _parse_response(response, batch)
             if parsed is None:
-                return {}, set(), set(batch)
-            values, ambiguous = parsed
-            return values, ambiguous, set()
-        return {}, set(), set(batch)
+                return {}, {}, set(), set(batch)
+            values, listings, ambiguous = parsed
+            return values, listings, ambiguous, set()
+        return {}, {}, set(), set(batch)
 
     def _throttle(self) -> None:
         now = self._clock()
@@ -255,32 +332,42 @@ class FigiLookup:
         ).hexdigest()[:12]
         return self.cache_dir / f"{safe}-{digest}.json"
 
-    def _read_cache(self, key: CacheKey) -> tuple[bool, str | None, bool]:
-        """Return ``(found, composite, ambiguous)`` for a cache key."""
+    def _read_cache(self, key: CacheKey) -> tuple[bool, str | None, bool, tuple[Listing, ...]]:
+        """Return ``(found, composite, ambiguous, listings)`` for a cache key."""
         path = self._cache_path(key)
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return False, None, False
-        if not isinstance(payload, dict):
-            return False, None, False
-        stored_key = (
-            payload.get("id_type"),
-            payload.get("value"),
-            payload.get("mic"),
-            payload.get("exch_code"),
-        )
+            return False, None, False, ()
+        parsed = _parse_payload(payload)
+        if parsed is None:
+            return False, None, False, ()
+        stored_key, composite, ambiguous, listings = parsed
         if stored_key != key:
-            return False, None, False
-        composite = payload.get("composite_figi")
-        if composite is not None and not isinstance(composite, str):
-            return False, None, False
-        ambiguous = payload.get("ambiguous") is True
-        if ambiguous and composite is not None:
-            return False, None, False
-        return True, composite, ambiguous
+            return False, None, False, ()
+        return True, composite, ambiguous, listings
 
-    def _write_cache(self, key: CacheKey, composite: str | None, *, ambiguous: bool) -> None:
+    def _read_path(
+        self, path: Path
+    ) -> tuple[CacheKey, str | None, bool, tuple[Listing, ...]] | None:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        parsed = _parse_payload(payload)
+        if parsed is None:
+            return None
+        stored_key, composite, ambiguous, listings = parsed
+        return stored_key, composite, ambiguous, listings
+
+    def _write_cache(
+        self,
+        key: CacheKey,
+        composite: str | None,
+        *,
+        ambiguous: bool,
+        listings: Sequence[Listing] = (),
+    ) -> None:
         path = self._cache_path(key)
         payload = {
             "id_type": key[0],
@@ -289,10 +376,71 @@ class FigiLookup:
             "exch_code": key[3],
             "composite_figi": composite,
             "ambiguous": ambiguous,
+            "listings": [_listing_payload(listing) for listing in listings],
         }
         temporary = path.with_suffix(".tmp")
         temporary.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
         temporary.replace(path)
+
+
+def _parse_payload(
+    payload: Any,
+) -> tuple[CacheKey, str | None, bool, tuple[Listing, ...]] | None:
+    """Validate one cache JSON object; ``None`` when it is not usable."""
+    if not isinstance(payload, dict):
+        return None
+    id_type = payload.get("id_type")
+    value = payload.get("value")
+    mic = payload.get("mic")
+    exch_code = payload.get("exch_code")
+    if not isinstance(id_type, str) or not isinstance(value, str):
+        return None
+    if mic is not None and not isinstance(mic, str):
+        return None
+    if exch_code is not None and not isinstance(exch_code, str):
+        return None
+    composite = payload.get("composite_figi")
+    if composite is not None and not isinstance(composite, str):
+        return None
+    ambiguous = payload.get("ambiguous") is True
+    if ambiguous and composite is not None:
+        return None
+    listings = _listings_from_payload(payload.get("listings"))
+    return (id_type, value, mic, exch_code), composite, ambiguous, listings
+
+
+def _listings_from_payload(value: Any) -> tuple[Listing, ...]:
+    """Read the additive ``listings`` key; old cache files lack it."""
+    if not isinstance(value, list):
+        return ()
+    listings: list[Listing] = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        listings.append(
+            Listing(
+                ticker=_optional_str(item.get("ticker")),
+                exch_code=_optional_str(item.get("exch_code")),
+                composite_figi=_optional_str(item.get("composite_figi")),
+                market_sector=_optional_str(item.get("market_sector")),
+                security_type=_optional_str(item.get("security_type")),
+            )
+        )
+    return tuple(listings)
+
+
+def _listing_payload(listing: Listing) -> dict[str, str | None]:
+    return {
+        "ticker": listing.ticker,
+        "exch_code": listing.exch_code,
+        "composite_figi": listing.composite_figi,
+        "market_sector": listing.market_sector,
+        "security_type": listing.security_type,
+    }
+
+
+def _optional_str(value: Any) -> str | None:
+    return value if isinstance(value, str) else None
 
 
 def _key(id_type: str, value: str, mic: str | None, exch_code: str | None) -> CacheKey:
@@ -309,7 +457,14 @@ def _key(id_type: str, value: str, mic: str | None, exch_code: str | None) -> Ca
 def _parse_response(
     response: httpx.Response,
     batch: Sequence[CacheKey],
-) -> tuple[dict[CacheKey, str | None], set[CacheKey]] | None:
+) -> (
+    tuple[
+        dict[CacheKey, str | None],
+        dict[CacheKey, tuple[Listing, ...]],
+        set[CacheKey],
+    ]
+    | None
+):
     try:
         payload: Any = response.json()
     except ValueError:
@@ -317,21 +472,47 @@ def _parse_response(
     if not isinstance(payload, list) or len(payload) != len(batch):
         return None
     values: dict[CacheKey, str | None] = {}
+    listings_by_key: dict[CacheKey, tuple[Listing, ...]] = {}
     ambiguous: set[CacheKey] = set()
     for key, entry in zip(batch, payload, strict=True):
-        composite, key_ambiguous = _composite_from_entry(
-            entry,
+        listings = _listings_from_entry(entry)
+        composite, key_ambiguous = _composite_from_listings(
+            listings,
             home_code=_HOME_MARKET_CODES.get(key[1][:2]) if key[0] == "ID_ISIN" else None,
             ambiguous_ok=key[0] != "ID_ISIN",
         )
         values[key] = composite
+        listings_by_key[key] = listings
         if key_ambiguous:
             ambiguous.add(key)
-    return values, ambiguous
+    return values, listings_by_key, ambiguous
 
 
-def _composite_from_entry(
-    entry: Any,
+def _listings_from_entry(entry: Any) -> tuple[Listing, ...]:
+    """Every instrument row of one mapping result, in response order."""
+    if not isinstance(entry, dict):
+        return ()
+    data = entry.get("data")
+    if not isinstance(data, list):
+        return ()
+    listings: list[Listing] = []
+    for instrument in data:
+        if not isinstance(instrument, dict):
+            continue
+        listings.append(
+            Listing(
+                ticker=_optional_str(instrument.get("ticker")),
+                exch_code=_optional_str(instrument.get("exchCode")),
+                composite_figi=_optional_str(instrument.get("compositeFIGI")),
+                market_sector=_optional_str(instrument.get("marketSector")),
+                security_type=_optional_str(instrument.get("securityType")),
+            )
+        )
+    return tuple(listings)
+
+
+def _composite_from_listings(
+    listings: Sequence[Listing],
     *,
     home_code: str | None = None,
     ambiguous_ok: bool = False,
@@ -345,17 +526,10 @@ def _composite_from_entry(
     composite is used. A venue-filtered ticker answer with several distinct
     composites is ambiguous and resolves to ``None`` (D47, issue #74).
     """
-    if not isinstance(entry, dict):
-        return None, False
-    data = entry.get("data")
-    if not isinstance(data, list):
-        return None, False
     rows = [
-        (instrument.get("exchCode"), instrument["compositeFIGI"])
-        for instrument in data
-        if isinstance(instrument, dict)
-        and isinstance(instrument.get("compositeFIGI"), str)
-        and instrument["compositeFIGI"]
+        (listing.exch_code, listing.composite_figi)
+        for listing in listings
+        if listing.composite_figi
     ]
     if not rows:
         return None, False

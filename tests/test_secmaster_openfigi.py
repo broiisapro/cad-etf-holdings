@@ -1,4 +1,4 @@
-"""Tests for the optional cached OpenFIGI lookup (issues #24, #74).
+"""Tests for the optional cached OpenFIGI lookup (issues #24, #74, #214).
 
 Every test is offline: an ``httpx.MockTransport`` stands in for the API and a
 fake clock stands in for the rate limiter's wait.
@@ -6,14 +6,16 @@ fake clock stands in for the rate limiter's wait.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 from collections.abc import Callable
 from pathlib import Path
 
 import httpx
 import pytest
 
-from etfh.secmaster import FigiLookup
+from etfh.secmaster import FigiLookup, Listing
 from tests.conftest import FakeClock
 
 URL = "https://api.openfigi.com/v3/mapping"
@@ -123,6 +125,15 @@ def test_cache_hit_makes_no_request_and_records_the_key(
         "exch_code": None,
         "composite_figi": "BBG000AAA111",
         "ambiguous": False,
+        "listings": [
+            {
+                "ticker": None,
+                "exch_code": None,
+                "composite_figi": "BBG000AAA111",
+                "market_sector": None,
+                "security_type": None,
+            }
+        ],
     }
 
 
@@ -330,3 +341,250 @@ def test_cached_ambiguity_is_reloaded_without_a_request(
     assert second.composite_figi("TICKER", "RY", "XTSE") is None
     assert second_api.requests == []
     assert second.ambiguous_keys == {("TICKER", "RY", "XTSE", None)}
+
+
+def _fail_if_called(request: httpx.Request) -> httpx.Response:
+    raise AssertionError(f"unexpected network request: {request.url}")
+
+
+_LISTING_ROWS = [
+    {
+        "ticker": "NWM",
+        "exchCode": "US",
+        "compositeFIGI": "BBG000US0001",
+        "marketSector": "Equity",
+        "securityType": "Common Stock",
+    },
+    {
+        "ticker": "NWM",
+        "exchCode": "CN",
+        "compositeFIGI": "BBG000CA0001",
+        "marketSector": "Equity",
+        "securityType": "Common Stock",
+    },
+    {
+        "ticker": "NWM",
+        "exchCode": "CT",
+        "compositeFIGI": "BBG000CA0001",
+        "marketSector": "Equity",
+        "securityType": "Common Stock",
+    },
+]
+
+
+def _respond_with_listings(request: httpx.Request) -> httpx.Response:
+    jobs = json.loads(request.content)
+    return httpx.Response(200, json=[{"data": _LISTING_ROWS} for _ in jobs])
+
+
+def test_cache_stores_every_listing_row_and_reads_them_back(
+    tmp_path: Path, fake_clock: FakeClock
+) -> None:
+    lookup, api = _lookup(tmp_path, _respond_with_listings, fake_clock)
+    assert lookup.composite_figi("ID_ISIN", "CA600000AA15") == "BBG000CA0001"
+    assert len(api.requests) == 1
+    payload = json.loads(next(iter(tmp_path.glob("*.json"))).read_text(encoding="utf-8"))
+    assert payload["composite_figi"] == "BBG000CA0001"
+    assert payload["listings"] == [
+        {
+            "ticker": "NWM",
+            "exch_code": "US",
+            "composite_figi": "BBG000US0001",
+            "market_sector": "Equity",
+            "security_type": "Common Stock",
+        },
+        {
+            "ticker": "NWM",
+            "exch_code": "CN",
+            "composite_figi": "BBG000CA0001",
+            "market_sector": "Equity",
+            "security_type": "Common Stock",
+        },
+        {
+            "ticker": "NWM",
+            "exch_code": "CT",
+            "composite_figi": "BBG000CA0001",
+            "market_sector": "Equity",
+            "security_type": "Common Stock",
+        },
+    ]
+    expected = tuple(
+        Listing(
+            ticker=row["ticker"],
+            exch_code=row["exchCode"],
+            composite_figi=row["compositeFIGI"],
+            market_sector=row["marketSector"],
+            security_type=row["securityType"],
+        )
+        for row in _LISTING_ROWS
+    )
+    assert lookup.listings_for("ID_ISIN", "CA600000AA15") == expected
+    assert lookup.listings_for("id_isin", " ca600000aa15 ") == expected
+    assert len(api.requests) == 1
+
+    reloaded = FigiLookup(
+        tmp_path,
+        transport=httpx.MockTransport(_fail_if_called),
+        clock=fake_clock.time,
+        sleep=fake_clock.sleep,
+    )
+    assert reloaded.composite_figi("ID_ISIN", "CA600000AA15") == "BBG000CA0001"
+    assert reloaded.listings_for("ID_ISIN", "CA600000AA15") == expected
+    assert reloaded.requests_made == 0
+    assert reloaded.cache_hits == 1
+
+
+def test_listings_for_merges_venue_filtered_cache_entries_without_network(
+    tmp_path: Path, fake_clock: FakeClock
+) -> None:
+    def responder(request: httpx.Request) -> httpx.Response:
+        jobs = json.loads(request.content)
+        entries = []
+        for job in jobs:
+            if job.get("micCode") == "XTSE":
+                entries.append(
+                    {
+                        "data": [
+                            {
+                                "ticker": "RY",
+                                "exchCode": "CT",
+                                "compositeFIGI": "BBG000CA0001",
+                                "marketSector": "Equity",
+                                "securityType": "Common Stock",
+                            }
+                        ]
+                    }
+                )
+            else:
+                entries.append(
+                    {
+                        "data": [
+                            {
+                                "ticker": "RY",
+                                "exchCode": "UN",
+                                "compositeFIGI": "BBG000US0001",
+                                "marketSector": "Equity",
+                                "securityType": "Common Stock",
+                            }
+                        ]
+                    }
+                )
+        return httpx.Response(200, json=entries)
+
+    lookup, api = _lookup(tmp_path, responder, fake_clock)
+    assert lookup.composite_figi("TICKER", "RY", "XTSE") == "BBG000CA0001"
+    assert lookup.composite_figi("TICKER", "RY", "XNYS") == "BBG000US0001"
+    assert len(api.requests) == 2
+    listings = lookup.listings_for("TICKER", "ry")
+    assert [(listing.exch_code, listing.composite_figi) for listing in listings] == [
+        ("UN", "BBG000US0001"),
+        ("CT", "BBG000CA0001"),
+    ]
+    assert lookup.listings_for("TICKER", "RY", mic="XTSE") == (
+        Listing(
+            ticker="RY",
+            exch_code="CT",
+            composite_figi="BBG000CA0001",
+            market_sector="Equity",
+            security_type="Common Stock",
+        ),
+    )
+    assert len(api.requests) == 2
+
+
+def _write_old_cache_entry(
+    cache_dir: Path,
+    id_type: str,
+    value: str,
+    composite: str | None,
+    *,
+    mic: str | None = None,
+    exch_code: str | None = None,
+    ambiguous: bool = False,
+) -> Path:
+    """Write a pre-#214 cache file exactly as the old module did."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(
+        r"[^A-Za-z0-9._-]+",
+        "_",
+        f"{id_type}_{value}_{mic or 'none'}_{exch_code or 'none'}",
+    )
+    digest = hashlib.sha256(
+        "|".join((id_type, value, mic or "", exch_code or "")).encode()
+    ).hexdigest()[:12]
+    path = cache_dir / f"{safe}-{digest}.json"
+    path.write_text(
+        json.dumps(
+            {
+                "id_type": id_type,
+                "value": value,
+                "mic": mic,
+                "exch_code": exch_code,
+                "composite_figi": composite,
+                "ambiguous": ambiguous,
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_old_format_cache_stays_readable_and_unchanged(
+    tmp_path: Path, fake_clock: FakeClock
+) -> None:
+    path = _write_old_cache_entry(tmp_path, "ID_ISIN", "CA600000AA15", "BBG000CA0001")
+    before = path.read_text(encoding="utf-8")
+    lookup = FigiLookup(
+        tmp_path,
+        transport=httpx.MockTransport(_fail_if_called),
+        clock=fake_clock.time,
+        sleep=fake_clock.sleep,
+    )
+    assert lookup.composite_figi("ID_ISIN", "CA600000AA15") == "BBG000CA0001"
+    assert lookup.requests_made == 0
+    assert lookup.cache_hits == 1
+    assert lookup.listings_for("ID_ISIN", "CA600000AA15") == ()
+    assert path.read_text(encoding="utf-8") == before
+
+
+def test_listings_for_missing_and_partial_cache_entries_without_network(
+    tmp_path: Path, fake_clock: FakeClock
+) -> None:
+    lookup = FigiLookup(
+        tmp_path,
+        transport=httpx.MockTransport(_fail_if_called),
+        clock=fake_clock.time,
+        sleep=fake_clock.sleep,
+    )
+    assert lookup.listings_for("ID_ISIN", "CA600000AA15") == ()
+    assert lookup.listings_for("TICKER", "RY", mic="XTSE") == ()
+    assert lookup.requests_made == 0
+
+    path = _write_old_cache_entry(tmp_path, "ID_ISIN", "CA600000AA15", "BBG000CA0001")
+    path.write_text(
+        json.dumps(
+            {
+                "id_type": "ID_ISIN",
+                "value": "CA600000AA15",
+                "mic": None,
+                "exch_code": None,
+                "composite_figi": "BBG000CA0001",
+                "ambiguous": False,
+                "listings": [{"ticker": "NWM", "exch_code": "US"}, "not a row"],
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    assert lookup.composite_figi("ID_ISIN", "CA600000AA15") == "BBG000CA0001"
+    assert lookup.listings_for("ID_ISIN", "CA600000AA15") == (
+        Listing(
+            ticker="NWM",
+            exch_code="US",
+            composite_figi=None,
+            market_sector=None,
+            security_type=None,
+        ),
+    )
+    assert lookup.requests_made == 0
