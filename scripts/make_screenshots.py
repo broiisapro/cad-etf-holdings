@@ -4,8 +4,9 @@
 The images must be reproducible and must never contain real issuer data, so the
 script starts the dashboard in demo mode (``ETFH_DEMO=1``), ignores any
 ``ETFH_DB`` in the environment, pins the as-of date to the committed synthetic
-expectation in ``tests/fixtures/expected_overlap.json`` and captures four
-1400x900 PNGs into ``docs/img/``: the Fund, This week, Overlap and Heatmap tabs.
+expectation in ``tests/fixtures/expected_overlap.json`` and captures six
+1400x900 PNGs into ``docs/img/``: the Fund, This week, Overlap, Heatmap, Owners
+and Trends tabs.
 
 Playwright is a development-only tool, not a project dependency::
 
@@ -181,7 +182,7 @@ def png_size(path: Path) -> tuple[int, int]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Start the demo, capture the four README images and stop the server."""
+    """Start the demo, capture the six README images and stop the server."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT, help="image directory")
     parser.add_argument("--timeout", type=float, default=120.0, help="server startup timeout")
@@ -212,20 +213,18 @@ def main(argv: list[str] | None = None) -> int:
 
             page.get_by_role("tab", name="This week").click()
             week_label = f"Week ending {week_ending(as_of).isoformat()}"
-            page.get_by_text(week_label).wait_for(timeout=120_000)
-            page.get_by_text("Security changes").wait_for(timeout=60_000)
-            page.locator(
-                '[data-testid="stTabPanel"]:visible [data-testid="stDataFrame"]'
-            ).first.wait_for(timeout=60_000)
+            visible = page.locator('[data-testid="stTabPanel"]:visible')
+            visible.get_by_text(week_label).wait_for(timeout=120_000)
+            visible.get_by_text("Security changes").wait_for(timeout=60_000)
+            visible.locator('[data-testid="stDataFrame"]').first.wait_for(timeout=60_000)
             page.wait_for_timeout(500)
             capture(page, out_dir / "week.png")
 
             page.get_by_role("tab", name="Overlap").click()
-            page.get_by_text("Common holdings").wait_for(timeout=60_000)
-            page.get_by_text(expected_overlap).wait_for(timeout=60_000)
-            page.locator('[data-testid="stTabPanel"]:visible [data-testid="stDataFrame"]').wait_for(
-                timeout=60_000
-            )
+            visible = page.locator('[data-testid="stTabPanel"]:visible')
+            visible.get_by_text("Common holdings", exact=True).wait_for(timeout=60_000)
+            visible.get_by_text(expected_overlap, exact=True).wait_for(timeout=60_000)
+            visible.locator('[data-testid="stDataFrame"]').wait_for(timeout=60_000)
             page.wait_for_timeout(500)
             capture(page, out_dir / "overlap.png")
 
@@ -238,6 +237,26 @@ def main(argv: list[str] | None = None) -> int:
                 raise RuntimeError(f"heatmap does not include {fund_a} and {fund_b}: {tags!r}")
             page.wait_for_timeout(500)
             capture(page, out_dir / "heatmap.png")
+
+            page.get_by_role("tab", name="Owners").click()
+            visible = page.locator('[data-testid="stTabPanel"]:visible')
+            owners_input = visible.locator('[data-testid="stTextInput"] input')
+            owners_input.wait_for(timeout=60_000)
+            owners_input.fill("NWM")
+            owners_input.press("Enter")
+            visible.get_by_text("Security id: ISIN:CA600000AA15").wait_for(timeout=120_000)
+            visible.locator('[data-testid="stVegaLiteChart"] svg').wait_for(timeout=60_000)
+            visible.locator('[data-testid="stDataFrame"]').first.wait_for(timeout=60_000)
+            page.wait_for_timeout(500)
+            capture(page, out_dir / "owners.png")
+
+            page.get_by_role("tab", name="Trends").click()
+            visible = page.locator('[data-testid="stTabPanel"]:visible')
+            visible.get_by_text("Fund trends — SYNA").wait_for(timeout=60_000)
+            visible.locator('[data-testid="stVegaLiteChart"] svg').first.wait_for(timeout=60_000)
+            visible.locator('[data-testid="stDataFrame"]').first.wait_for(timeout=60_000)
+            page.wait_for_timeout(500)
+            capture(page, out_dir / "trends.png")
         finally:
             browser.close()
     return 0
