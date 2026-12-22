@@ -38,18 +38,25 @@ analysis, not a published artifact; publication stays aggregates-only (D79).
 
 from __future__ import annotations
 
+from datetime import date, timedelta
 from typing import Any
 
 import duckdb
 import polars as pl
 
+from etfh.asof import cutoff_utc
 from etfh.secmaster.names import infer_kind, normalize_name
+from etfh.types import FileFormat, SourceKind
 
 __all__ = [
+    "OWNERS_COLUMNS",
+    "OWNERSHIP_HISTORY_COLUMNS",
     "SECURITY_CANDIDATE_COLUMNS",
     "AmbiguousSecurityError",
     "SecurityNotFoundError",
     "lookup_security",
+    "owners",
+    "ownership_history",
     "resolve_security",
 ]
 
@@ -267,6 +274,282 @@ def resolve_security(con: duckdb.DuckDBPyConnection, query: str) -> str:
     if candidates.height > 1:
         raise AmbiguousSecurityError(query, candidates)
     return str(candidates["security_id"][0])
+
+
+def owners(
+    con: duckdb.DuckDBPyConnection,
+    security_id: str,
+    asof: date,
+    *,
+    include_partial: bool = False,
+) -> pl.DataFrame:
+    """Funds holding ``security_id`` as known on ``asof``.
+
+    Returns one row per owning fund with columns ``fund``, ``asof`` (the query
+    date), ``as_of_date`` (the selected portfolio date), ``security_id``,
+    ``weight`` (fraction, duplicate lines summed), ``aum``, ``value``,
+    ``currency``, ``source_id``, ``source_kind`` (``daily`` or ``quarterly``)
+    and ``partial``. Rows are sorted by weight descending, then fund.
+
+    By default only complete/daily selections are returned. With
+    ``include_partial=True`` quarterly disclosures and ``partial_list`` daily
+    files are also returned, flagged ``partial=True`` in the same frame.
+
+    Raises :class:`SecurityNotFoundError` when ``security_id`` never appears in
+    the holdings table; returns an empty owners frame when it exists in the
+    database but no visible fund holds it on ``asof``.
+    """
+    _require_security(con, security_id)
+    versions = _load_versions(con)
+    selected = _select_versions(versions, asof)
+    if not include_partial:
+        selected = selected.filter(~pl.col("partial"))
+    target = _load_target(con, security_id)
+    aum = _aum_asof(_load_metrics(con), asof)
+    held = _holdings_for_selection(selected, target, aum)
+    if held.is_empty():
+        return pl.DataFrame(schema=_OWNERS_SCHEMA)
+    result = (
+        held.with_columns(
+            pl.lit(asof, dtype=pl.Date).alias("asof"),
+            pl.lit(security_id).alias("security_id"),
+        )
+        .select(list(OWNERS_COLUMNS))
+        .sort(["weight", "fund"], descending=[True, False])
+    )
+    return result
+
+
+def ownership_history(
+    con: duckdb.DuckDBPyConnection,
+    security_id: str,
+    start: date,
+    end: date,
+    *,
+    include_partial: bool = False,
+) -> pl.DataFrame:
+    """Daily ownership summary for ``security_id`` over ``[start, end]``.
+
+    One row per calendar as-of date in the range. Each row is computed with
+    the as-of rule for that date (a weekend as-of date repeats the latest
+    version known by then, never a future one) and has columns ``asof``,
+    ``n_funds``, ``total_weight``, ``total_value``, ``n_funds_with_value``,
+    ``n_partial_funds``, ``partial_weight``, ``partial_value`` and
+    ``n_partial_funds_with_value``.
+
+    ``n_funds``/``total_weight``/``total_value`` never include partial lists.
+    With ``include_partial=True`` partial funds are summarised separately in
+    the ``partial_*`` columns and are still not mixed into the daily totals.
+
+    Raises :class:`SecurityNotFoundError` when ``security_id`` never appears in
+    the holdings table and ``ValueError`` when ``start > end``.
+    """
+    if start > end:
+        raise ValueError("start must not be after end")
+    _require_security(con, security_id)
+    versions = _load_versions(con)
+    target = _load_target(con, security_id)
+    metrics = _load_metrics(con)
+    rows: list[dict[str, object]] = []
+    day = start
+    while day <= end:
+        selected = _select_versions(versions, day)
+        aum = _aum_asof(metrics, day)
+        complete = _holdings_for_selection(selected.filter(~pl.col("partial")), target, aum)
+        partial = (
+            _holdings_for_selection(selected.filter(pl.col("partial")), target, aum)
+            if include_partial
+            else pl.DataFrame(schema=_HOLDING_SCHEMA)
+        )
+        row: dict[str, object] = {"asof": day}
+        row.update(_daily_totals(complete))
+        row.update(_partial_totals(partial))
+        rows.append(row)
+        day += timedelta(days=1)
+    return pl.DataFrame(rows, schema=_HISTORY_SCHEMA)
+
+
+def _require_security(con: duckdb.DuckDBPyConnection, security_id: str) -> None:
+    row = con.execute(
+        "SELECT 1 FROM holdings WHERE security_id = ? LIMIT 1", [security_id]
+    ).fetchone()
+    if row is None:
+        raise SecurityNotFoundError(security_id)
+
+
+def _load_versions(con: duckdb.DuckDBPyConnection) -> pl.DataFrame:
+    partial_shas = _partial_list_shas(con)
+    frame = con.execute(
+        """
+        SELECT DISTINCT h.fund_ticker, h.as_of_date, h.file_version, h.source_id,
+               h.raw_file_sha256, epoch_us(h.known_at) AS known_us,
+               COALESCE(s.kind, '') AS kind, COALESCE(s.format, '') AS format
+        FROM holdings h
+        LEFT JOIN sources s ON s.source_id = h.source_id
+        """
+    ).pl()
+    if frame.is_empty():
+        return pl.DataFrame(schema=_VERSION_SCHEMA)
+    quarterly = (pl.col("kind") == SourceKind.quarterly_disclosure.value) | (
+        (pl.col("kind") == SourceKind.synthetic.value) & (pl.col("format") == FileFormat.pdf.value)
+    )
+    partial_sha = pl.col("raw_file_sha256").is_in(partial_shas) if partial_shas else pl.lit(False)
+    return frame.with_columns(
+        pl.when(quarterly)
+        .then(pl.lit("quarterly"))
+        .otherwise(pl.lit("daily"))
+        .alias("source_kind"),
+        pl.when(quarterly)
+        .then(pl.lit(1, dtype=pl.Int32))
+        .otherwise(pl.lit(0, dtype=pl.Int32))
+        .alias("priority"),
+    ).with_columns(
+        ((pl.col("priority") == 1) | partial_sha).alias("partial"),
+    )
+
+
+def _partial_list_shas(con: duckdb.DuckDBPyConnection) -> list[str]:
+    try:
+        frame = con.execute(
+            'SELECT DISTINCT raw_file_sha256 FROM qa_events WHERE "check" = ?',
+            ["partial_list"],
+        ).pl()
+    except duckdb.CatalogException:
+        return []
+    return sorted(str(sha) for sha in frame["raw_file_sha256"].to_list())
+
+
+def _cutoff_us(asof: date) -> int:
+    return int(cutoff_utc(asof).timestamp()) * 1_000_000
+
+
+def _select_versions(versions: pl.DataFrame, asof: date) -> pl.DataFrame:
+    if versions.is_empty():
+        return versions
+    visible = versions.filter(pl.col("known_us") < _cutoff_us(asof))
+    if visible.is_empty():
+        return visible
+    return visible.sort(
+        ["fund_ticker", "priority", "as_of_date", "file_version", "source_id", "raw_file_sha256"],
+        descending=[False, False, True, True, False, False],
+    ).unique(subset=["fund_ticker"], keep="first", maintain_order=True)
+
+
+def _load_target(con: duckdb.DuckDBPyConnection, security_id: str) -> pl.DataFrame:
+    rows = con.execute(
+        """
+        SELECT fund_ticker, as_of_date, file_version, source_id, weight, security_name
+        FROM holdings
+        WHERE security_id = ?
+        """,
+        [security_id],
+    ).pl()
+    if rows.is_empty():
+        return pl.DataFrame(schema=_TARGET_SCHEMA)
+    return rows.group_by(["fund_ticker", "as_of_date", "file_version", "source_id"]).agg(
+        pl.col("weight").sum().alias("weight"),
+        pl.col("security_name").sort().first().alias("security_name"),
+    )
+
+
+def _load_metrics(con: duckdb.DuckDBPyConnection) -> pl.DataFrame:
+    try:
+        return con.execute(
+            """
+            SELECT fund_ticker, as_of_date, epoch_us(known_at) AS known_us,
+                   file_version, aum, currency, source_id, raw_file_sha256
+            FROM fund_metrics
+            """
+        ).pl()
+    except duckdb.CatalogException:
+        return pl.DataFrame(schema=_METRICS_SCHEMA)
+
+
+def _aum_asof(metrics: pl.DataFrame, asof: date) -> pl.DataFrame:
+    if metrics.is_empty():
+        return pl.DataFrame(schema=_AUM_SCHEMA)
+    visible = metrics.filter(pl.col("known_us") < _cutoff_us(asof))
+    if visible.is_empty():
+        return pl.DataFrame(schema=_AUM_SCHEMA)
+    latest = (
+        visible.sort(
+            [
+                "fund_ticker",
+                "as_of_date",
+                "known_us",
+                "file_version",
+                "source_id",
+                "raw_file_sha256",
+            ],
+            descending=[False, False, True, True, False, False],
+        )
+        .unique(subset=["fund_ticker", "as_of_date"], keep="first", maintain_order=True)
+        .select("fund_ticker", "as_of_date", "aum", "currency")
+    )
+    return latest
+
+
+def _holdings_for_selection(
+    selected: pl.DataFrame,
+    target: pl.DataFrame,
+    aum: pl.DataFrame,
+) -> pl.DataFrame:
+    if selected.is_empty() or target.is_empty():
+        return pl.DataFrame(schema=_HOLDING_SCHEMA)
+    joined = selected.select(
+        "fund_ticker", "as_of_date", "file_version", "source_id", "source_kind", "partial"
+    ).join(
+        target.select("fund_ticker", "as_of_date", "file_version", "source_id", "weight"),
+        on=["fund_ticker", "as_of_date", "file_version", "source_id"],
+        how="inner",
+    )
+    if joined.is_empty():
+        return pl.DataFrame(schema=_HOLDING_SCHEMA)
+    joined = joined.join(aum, on=["fund_ticker", "as_of_date"], how="left")
+    return joined.select(
+        pl.col("fund_ticker").alias("fund"),
+        "as_of_date",
+        "weight",
+        pl.col("aum").cast(pl.Float64),
+        pl.when(pl.col("aum").is_not_null())
+        .then(pl.col("weight") * pl.col("aum"))
+        .otherwise(pl.lit(None, dtype=pl.Float64))
+        .alias("value"),
+        pl.col("currency").cast(pl.String),
+        "source_id",
+        "source_kind",
+        "partial",
+    )
+
+
+def _totals(frame: pl.DataFrame) -> tuple[int, float, float | None, int]:
+    n_funds = frame.height
+    if n_funds == 0:
+        return 0, 0.0, 0.0, 0
+    weights = [float(value) for value in frame["weight"].to_list()]
+    values = [value for value in frame["value"].to_list() if value is not None]
+    total_value = sum(float(value) for value in values) if values else None
+    return n_funds, sum(weights), total_value, len(values)
+
+
+def _daily_totals(frame: pl.DataFrame) -> dict[str, object]:
+    n_funds, total_weight, total_value, n_with_value = _totals(frame)
+    return {
+        "n_funds": n_funds,
+        "total_weight": total_weight,
+        "total_value": total_value,
+        "n_funds_with_value": n_with_value,
+    }
+
+
+def _partial_totals(frame: pl.DataFrame) -> dict[str, object]:
+    n_funds, partial_weight, partial_value, n_with_value = _totals(frame)
+    return {
+        "n_partial_funds": n_funds,
+        "partial_weight": partial_weight,
+        "partial_value": partial_value,
+        "n_partial_funds_with_value": n_with_value,
+    }
 
 
 def _parse_mic_ticker(query: str) -> tuple[str, str] | None:
