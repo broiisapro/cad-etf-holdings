@@ -753,6 +753,9 @@ def test_collect_logs_one_line_per_pair_and_only_fetches_allowed(
         "unchanged source=fake_daily fund=FAKE",
         "skipped: terms source=fake_blocked fund=FAKE decision=not_allowed",
         "skipped: unsupported source=fake_unsupported fund=FAKE",
+        "summary: source=fake_blocked attempted=0 new=0 unchanged=0 failed=0 skipped=1",
+        "summary: source=fake_daily attempted=1 new=0 unchanged=1 failed=0 skipped=0",
+        "summary: source=fake_unsupported attempted=0 new=0 unchanged=0 failed=0 skipped=1",
     ]
     assert collector.calls == [("FAKE", date(2026, 11, 2))]
     assert lookups == ["fake_daily"]
@@ -1140,6 +1143,7 @@ def test_collect_aum_touches_metrics_sources_only_and_reports_derivations(
     assert result.output.strip().splitlines() == [
         "derived: purpose_metrics from purpose_daily",
         "unchanged source=bmo_metrics fund=ZEM",
+        "summary: source=bmo_metrics attempted=1 new=0 unchanged=1 failed=0 skipped=0",
     ]
     assert lookups == ["purpose_metrics", "bmo_metrics"]
     assert collector.calls == [("ZEM", date(2026, 11, 2))]
@@ -1175,6 +1179,8 @@ def test_collect_aum_refuses_a_not_allowed_metrics_source_without_a_lookup(
     assert result.output.strip().splitlines() == [
         "skipped: unsupported source=evolve_metrics fund=ETHH",
         "skipped: terms source=bmo_metrics fund=ZEM decision=not_allowed",
+        "summary: source=bmo_metrics attempted=0 new=0 unchanged=0 failed=0 skipped=1",
+        "summary: source=evolve_metrics attempted=0 new=0 unchanged=0 failed=0 skipped=1",
     ]
     assert lookups == []
 
@@ -1564,5 +1570,8 @@ def test_collect_skips_metrics_sources(tmp_path: Path, monkeypatch: pytest.Monke
         ],
     )
     assert result.exit_code == 0, result.output
-    assert result.output.strip().splitlines() == ["unchanged source=fake_daily fund=FAKE"]
+    assert result.output.strip().splitlines() == [
+        "unchanged source=fake_daily fund=FAKE",
+        "summary: source=fake_daily attempted=1 new=0 unchanged=1 failed=0 skipped=0",
+    ]
     assert lookups == ["fake_daily"]

@@ -384,6 +384,7 @@ def test_run_collect_loads_env_and_runs_collect_metrics_build_qa(tmp_path: Path)
         f"collect --kind daily --max-minutes 25 --date today --raw {sandbox.repo}/raw",
         f"collect-aum --date today --raw {sandbox.repo}/raw",
         f"collect --kind quarterly --max-minutes 27 --date today --raw {sandbox.repo}/raw",
+        f"sources --health --raw {sandbox.repo}/raw --date today",
         f"build --raw {sandbox.repo}/raw --out {sandbox.repo}/build",
         f"qa --db {sandbox.repo}/build/etfh.duckdb",
     ]
@@ -417,7 +418,7 @@ def test_run_collect_passes_openfigi_when_the_env_asks_for_it(tmp_path: Path) ->
     )
     result = _run_collect(sandbox)
     assert result.returncode == 0, result.stderr
-    assert sandbox.etfh_log.read_text(encoding="utf-8").splitlines()[3] == (
+    assert sandbox.etfh_log.read_text(encoding="utf-8").splitlines()[4] == (
         f"build --raw {sandbox.repo}/raw --out {sandbox.repo}/build --openfigi"
     )
 

@@ -9,11 +9,17 @@ Commands:
   (:mod:`etfh.quarterly`), least recently checked first; the last-check dates
   live in ``<raw>/../.etfh/quarterly_checks.json``. When ``--max-minutes`` is
   used up the command stops before the next fund, prints how many are left and
-  exits 0.
+  exits 0. A source that refuses its first funds (403, or 429 after the
+  retries) is not asked again in that run, and every run ends with one
+  ``summary:`` line per source (issue #250).
 - ``collect-aum --date YYYY-MM-DD|today --raw DIR [--config DIR]`` collects fund
   metrics (NAV per unit, shares outstanding, AUM) from ``fund_metrics`` sources
   only, through the same terms gate; ``purpose_metrics`` is derived from the
   already-collected ``purpose_daily`` files and prints a ``derived:`` line.
+- ``sources --health --raw DIR [--date D] [--config DIR]
+  [--format text|markdown]`` lists every daily source with its newest data date
+  and age in business days, and marks it stale after five (counts and dates
+  only).
 - ``parse --raw DIR --out DIR [--config DIR]`` writes every parseable frame to
   ``<out>/parsed.parquet``.
 - ``build --raw DIR --out DIR [--config DIR] [--openfigi [--figi-cache DIR]]``
@@ -91,7 +97,7 @@ from contextlib import nullcontext
 from datetime import UTC, date, datetime, timedelta
 from functools import partial
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, cast
 from zoneinfo import ZoneInfo
 
 import duckdb
@@ -150,6 +156,13 @@ from etfh.secmaster.openfigi import FigiLookup
 from etfh.secmaster.overrides import load_overrides
 from etfh.secmaster.review import append_overrides, approve
 from etfh.site import render_site
+from etfh.source_health import (
+    RunReport,
+    StatusWatch,
+    health_lines,
+    health_markdown,
+    source_health,
+)
 from etfh.spotcheck import spotcheck as run_spotcheck
 from etfh.storage import RawStore
 from etfh.trends import fund_trends as compute_fund_trends
@@ -169,6 +182,7 @@ _FLOW_METHOD = "Δshares × NAV (estimate; ignores distributions and in-kind eff
 _DERIVED_METRICS = {"purpose_metrics": "purpose_daily"}
 _QA_FORMATS = ("text", "markdown", "json")
 _COLLECT_KINDS = ("daily", "quarterly", "all")
+_HEALTH_FORMATS = ("text", "markdown")
 # Failures that say nothing about what the issuer has published.
 _NO_ANSWER = (RobotsDisallowedError, HTTPRetryError, httpx.HTTPError)
 
@@ -240,11 +254,14 @@ def collect(
     sources = load_sources(config / "sources.yaml")
     funds = sorted(load_funds(config / "funds.csv", sources), key=lambda fund: fund.ticker)
     store = RawStore(raw)
-    with PoliteClient() as client:
+    report = RunReport()
+    with PoliteClient() as polite:
+        client = StatusWatch(polite)
         if kind in ("daily", "all"):
-            _collect_daily(funds, sources, day, client, store, budget)
+            _collect_daily(funds, sources, day, client, store, budget, report)
         if kind in ("quarterly", "all"):
-            _collect_quarterly(funds, sources, day, client, store, budget)
+            _collect_quarterly(funds, sources, day, client, store, budget, report)
+    _echo_summary(report)
 
 
 @app.command("collect-aum")
@@ -268,13 +285,16 @@ def collect_aum(
     funds = load_funds(config / "funds.csv", sources)
     store = RawStore(raw)
     derived: set[str] = set()
-    with PoliteClient() as client:
+    report = RunReport()
+    with PoliteClient() as polite:
+        client = StatusWatch(polite)
         for fund in sorted(funds, key=lambda fund: fund.ticker):
             for source_id in fund.source_ids:
                 source = sources.get(source_id)
                 if source is None or not _is_metrics_source(source):
                     continue
                 if not _gate_source(source_id, fund.ticker, source):
+                    report.skipped(source_id)
                     continue
                 origin = _DERIVED_METRICS.get(source_id)
                 if origin is not None and collector_for(source) is None:
@@ -282,7 +302,43 @@ def collect_aum(
                         typer.echo(f"derived: {source_id} from {origin}")
                         derived.add(source_id)
                     continue
-                _collect_pair(fund, source_id, sources, day, client, store)
+                _collect_pair(fund, source_id, sources, day, client, store, report)
+    _echo_summary(report)
+
+
+@app.command("sources")
+def sources_command(
+    health: Annotated[
+        bool, typer.Option("--health", help="how current each daily source is")
+    ] = False,
+    date_value: Annotated[
+        str, typer.Option("--date", help="YYYY-MM-DD or 'today' in America/Toronto")
+    ] = "today",
+    raw: Annotated[Path, typer.Option("--raw", help="raw store directory")] = Path("raw"),
+    config: Annotated[Path, typer.Option("--config", help="config directory")] = Path("config"),
+    output_format: Annotated[str, typer.Option("--format", help="text or markdown")] = "text",
+) -> None:
+    """Report on the configured sources from the raw store; contacts nobody."""
+    if not health:
+        raise typer.BadParameter("the only report so far is --health", param_hint="--health")
+    if output_format not in _HEALTH_FORMATS:
+        raise typer.BadParameter(
+            f"expected one of {', '.join(_HEALTH_FORMATS)}, got {output_format!r}",
+            param_hint="--format",
+        )
+    day = _parse_date(date_value, "--date")
+    if not raw.is_dir():
+        raise typer.BadParameter(f"raw store not found: {raw}", param_hint="--raw")
+    sources = load_sources(config / "sources.yaml")
+    funds = load_funds(config / "funds.csv", sources)
+    rows = source_health(
+        sources, funds, RawStore(raw).iter_raw(), day, derived=tuple(_DERIVED_METRICS)
+    )
+    if output_format == "markdown":
+        typer.echo(health_markdown(rows, day), nl=False)
+        return
+    for line in health_lines(rows):
+        typer.echo(line)
 
 
 @app.command()
@@ -1544,13 +1600,19 @@ class _TimeBudget:
         return f"stopped: time budget of {self.max_minutes:g} min used up; {left} {what} left"
 
 
+def _echo_summary(report: RunReport) -> None:
+    for line in report.summary_lines():
+        typer.echo(line)
+
+
 def _collect_daily(
     funds: Sequence[Fund],
     sources: Mapping[str, Source],
     day: date,
-    client: PoliteClient,
+    client: StatusWatch,
     store: RawStore,
     budget: _TimeBudget,
+    report: RunReport,
 ) -> None:
     """Collect every source that is neither quarterly nor fund metrics.
 
@@ -1579,28 +1641,33 @@ def _collect_daily(
                 for _, remaining in pending[index:]
             )
             typer.echo(budget.stop_line(left, "daily fund(s)"))
+            for _, remaining in pending[index:]:
+                for source_id in remaining:
+                    report.skipped(source_id)
             return
         for source_id in source_ids:
-            _collect_pair(fund, source_id, sources, day, client, store)
+            _collect_pair(fund, source_id, sources, day, client, store, report)
 
 
 def _collect_quarterly(
     funds: Sequence[Fund],
     sources: Mapping[str, Source],
     day: date,
-    client: PoliteClient,
+    client: StatusWatch,
     store: RawStore,
     budget: _TimeBudget,
+    report: RunReport,
 ) -> None:
     """Collect the quarterly disclosures that are due, least recently checked first."""
-    pairs = [
-        (fund, source_id)
-        for fund in funds
-        for source_id in fund.source_ids
-        if source_id in sources
-        and _is_quarterly_source(sources[source_id])
-        and _gate_source(source_id, fund.ticker, sources[source_id])
-    ]
+    pairs: list[tuple[Fund, str]] = []
+    for fund in funds:
+        for source_id in fund.source_ids:
+            if source_id not in sources or not _is_quarterly_source(sources[source_id]):
+                continue
+            if _gate_source(source_id, fund.ticker, sources[source_id]):
+                pairs.append((fund, source_id))
+            else:
+                report.skipped(source_id)
     if not pairs:
         return
     stored: dict[tuple[str, str], list[RawFile]] = {}
@@ -1616,15 +1683,22 @@ def _collect_quarterly(
             due.append((fund, source_id))
         else:
             typer.echo(f"skipped: not due source={source_id} fund={fund.ticker} ({reason})")
+            report.skipped(source_id)
     due.sort(key=lambda pair: log.queue_key(pair[1], pair[0].ticker))
 
     answered = unanswered = 0
-    for fund, source_id in due:
+    for index, (fund, source_id) in enumerate(due):
         if budget.used_up():
             left = len(due) - answered - unanswered
             typer.echo(budget.stop_line(left, "quarterly fund(s)"))
+            for _, remaining in due[index:]:
+                report.skipped(remaining)
             break
-        if _collect_pair(fund, source_id, sources, day, client, store):
+        # A fund left unasked is not recorded as checked, so it stays due.
+        if report.is_refusing(source_id):
+            _skip_refusing(source_id, report)
+            continue
+        if _collect_pair(fund, source_id, sources, day, client, store, report):
             answered += 1
             log.record(source_id, fund.ticker, day, answered=True)
         else:
@@ -1641,8 +1715,9 @@ def _collect_pair(
     source_id: str,
     sources: Mapping[str, Source],
     day: date,
-    client: PoliteClient,
+    client: StatusWatch,
     store: RawStore,
+    report: RunReport,
 ) -> bool:
     """Collect one fund/source pair and log its line.
 
@@ -1652,23 +1727,35 @@ def _collect_pair(
     """
     source = sources.get(source_id)
     if not _gate_source(source_id, fund.ticker, source):
+        report.skipped(source_id)
         return False
     assert source is not None  # narrowed by _gate_source
     collector = collector_for(source)
     if collector is None:
         typer.echo(f"error source={source_id} fund={fund.ticker}: no collector registered")
+        report.failed(source_id, refused=False)
         return False
+    if report.is_refusing(source_id):
+        _skip_refusing(source_id, report)
+        return False
+    client.reset()
+    started = datetime.now(UTC)
     try:
-        files = collector.fetch(fund, day, client, store)
+        files = collector.fetch(fund, day, cast(PoliteClient, client), store)
     except CollectError as error:
         typer.echo(f"error source={source_id} fund={fund.ticker}: {error.reason}")
+        report.failed(source_id, refused=client.refused)
         return not isinstance(error.__cause__, _NO_ANSWER)
     except httpx.HTTPError as error:
         typer.echo(f"error source={source_id} fund={fund.ticker}: {type(error).__name__}: {error}")
+        report.failed(source_id, refused=False)
         return False
     except TermsNotAllowedError as error:
         typer.echo(f"skipped: terms source={source_id} fund={fund.ticker} ({error})")
+        report.skipped(source_id)
         return False
+    # The store hands back the old version when the bytes did not change.
+    report.answered(source_id, new=any(raw.fetched_at >= started for raw in files))
     if not files:
         typer.echo(f"unchanged source={source_id} fund={fund.ticker}")
     elif len(files) == 1:
@@ -1676,6 +1763,12 @@ def _collect_pair(
     else:
         typer.echo(f"fetched source={source_id} fund={fund.ticker} {len(files)} files")
     return True
+
+
+def _skip_refusing(source_id: str, report: RunReport) -> None:
+    line = report.skip_refusing(source_id)
+    if line is not None:
+        typer.echo(line)
 
 
 def _gate_source(source_id: str, fund_ticker: str, source: Source | None) -> bool:
