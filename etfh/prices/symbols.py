@@ -358,7 +358,7 @@ def _is_us_listing(mic: str | None, exch_code: str | None) -> bool:
     carries either the venue code (``UN``, ``UW``, ``UP``) or the MIC itself, and
     both go through the same alias table as :func:`symbol_for`.
     """
-    if exch_code == _US_COMPOSITE:
+    if exch_code is not None and exch_code.strip().upper() == _US_COMPOSITE:
         return True
     return any(label is not None and _mic(label) in _US_MICS for label in (mic, exch_code))
 

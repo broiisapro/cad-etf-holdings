@@ -286,6 +286,17 @@ def test_cached_figi_resolver_accepts_a_us_listing_venue(tmp_path: Path, us_exch
     assert resolve.ambiguous_count == 0
 
 
+@pytest.mark.parametrize("us_exch_code", ["us", "un", "uw", " xnas "])
+def test_cached_figi_resolver_normalizes_listing_venue_codes(
+    tmp_path: Path, us_exch_code: str
+) -> None:
+    cache = tmp_path / "openfigi"
+    _cross_listed_us_security(cache, "CA600000AA15", "NWM", us_exch_code=us_exch_code)
+    resolve = cached_figi_resolver(cache)
+
+    assert resolve("ISIN:CA600000AA15", None, None) == "NWM"
+
+
 def test_cached_figi_resolver_refuses_several_us_listings_and_counts_them(
     tmp_path: Path,
 ) -> None:
