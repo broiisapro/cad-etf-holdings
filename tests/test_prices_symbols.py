@@ -566,6 +566,22 @@ def test_cached_figi_resolver_does_not_create_a_missing_cache_dir(tmp_path: Path
     assert not cache.exists()
 
 
+def test_cached_figi_resolver_ignores_new_format_ambiguity(tmp_path: Path) -> None:
+    cache = tmp_path / "openfigi"
+    _write_cache_entry(
+        cache,
+        "ID_ISIN",
+        "CA600000AA15",
+        "BBG000CA0001",
+        ambiguous=True,
+        listings=[_listing("NWM", "US", "BBG000US0001")],
+    )
+    resolve = cached_figi_resolver(cache)
+
+    assert resolve("ISIN:CA600000AA15", None, None) is None
+    assert resolve.ambiguous_count == 0
+
+
 class _ExplodingClient:
     """A transport that fails the test if the resolver tries to use the network."""
 
@@ -578,9 +594,11 @@ def test_cached_figi_resolver_never_uses_the_network(
 ) -> None:
     cache = tmp_path / "openfigi"
     _us_security(cache, "US0378331005", "BBG000B9XRY4", "AAPL")
+    _cross_listed_us_security(cache, "CA600000AA15", "NWM")
     monkeypatch.setattr("etfh.secmaster.openfigi.httpx.Client", _ExplodingClient)
     resolve = cached_figi_resolver(cache)
 
     assert resolve("ISIN:US0378331005", None, None) == "AAPL"
+    assert resolve("ISIN:CA600000AA15", None, None) == "NWM"
     assert resolve("ISIN:CA0000000001", None, None) is None
     assert resolve(None, "AAPL", "XNAS") == "AAPL"
