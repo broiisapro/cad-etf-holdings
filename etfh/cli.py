@@ -70,10 +70,12 @@ Commands:
   responses (D78/D84); the request budget is shared between commands.
 - ``event-study --db PATH --raw DIR --out DIR [--source tiingo|synthetic]
   [--benchmark SPY] [--min-weight X] [--window -5,5]
-  [--model market_adjusted|market_model] [--figi-cache DIR]`` measures abnormal
-  returns around large additions (FR-3.2) and writes the public aggregates plus
-  the internal per-event table; the real source resolves ISIN/FIGI rows through
-  the build's cached OpenFIGI mappings (D90a).
+  [--model market_adjusted|market_model] [--figi-cache DIR] [--plan]`` measures
+  abnormal returns around large additions (FR-3.2) and writes the public
+  aggregates plus the internal per-event table; the real source resolves
+  ISIN/FIGI rows through the build's cached OpenFIGI mappings (D90a). ``--plan``
+  only shows what that run would request and how it fits the price budget: no
+  network, nothing written.
 - ``verify-raw --raw DIR`` / ``sync-raw --from SRC --to DST [--dry-run]``
   check the raw store against its sidecars and copy verified pairs into
   another store (interfaces wave 08 §2).
@@ -86,7 +88,8 @@ import os
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Literal
 from zoneinfo import ZoneInfo
@@ -108,7 +111,7 @@ from etfh.collect.registry import CollectError, collector_for
 from etfh.dataset import build_dataset
 from etfh.digest import build_digest, default_week_end, validate_digest
 from etfh.events import large_additions
-from etfh.eventstudy import EventStudyResult, run_event_study, write_outputs
+from etfh.eventstudy import EventStudyResult, price_needs, run_event_study, write_outputs
 from etfh.export import export_aggregates
 from etfh.flowcheck import flow_checks as compute_flow_checks
 from etfh.http import HTTPRetryError, PoliteClient, RobotsDisallowedError
@@ -119,11 +122,18 @@ from etfh.parse.registry import find_parser
 from etfh.prices import (
     ApiKeyMissingError,
     BudgetExceededError,
+    BudgetSchedule,
+    PlannedPrices,
+    PriceBudget,
     PriceFetchError,
+    PricePlan,
+    PriceRequest,
     PriceSourceError,
     SyntheticPrices,
     TiingoPrices,
+    build_plan,
     cached_figi_resolver,
+    cached_status,
     symbol_for,
 )
 from etfh.quarterly import CheckLog, check_log_path, not_due_reason
@@ -1170,9 +1180,16 @@ def event_study(
         Path | None,
         typer.Option(
             "--budget",
-            help="shared request budget file (default: <raw>/.etfh/price_budget.json)",
+            help="shared request budget file (default: <raw>/../.etfh/price_budget.json)",
         ),
     ] = None,
+    plan: Annotated[
+        bool,
+        typer.Option(
+            "--plan",
+            help="only show what a live run would request and how it fits the budget; no network",
+        ),
+    ] = False,
     figi_cache: Annotated[
         Path,
         typer.Option(
@@ -1199,6 +1216,13 @@ def event_study(
     separately under ``by_source_kind`` - they are never pooled. Each kind also
     carries the seeded placebo baseline and addition-size (``weight_after``)
     tercile buckets; every number stays an aggregate.
+
+    ``--plan`` stops before any request and writes nothing. It lists the symbols
+    (internal: they come from holdings), the date ranges after merging
+    overlapping windows, what the raw store already answers and how many runs
+    and days the rest needs under the plan limits. A live ``--source tiingo``
+    run requests exactly those ranges; when the budget runs out it stops without
+    writing results, and the same command resumes from the stored responses.
     """
     if not 0.0 < min_weight <= 1.0:
         typer.echo("error: --min-weight must be a fraction in (0, 1]", err=True)
@@ -1215,9 +1239,24 @@ def event_study(
     finally:
         connection.close()
 
-    prices: SyntheticPrices | TiingoPrices
+    benchmark = benchmark.strip().upper()
+    budget_path = budget if budget is not None else _default_price_budget(raw)
+    if plan:
+        _show_price_plan(
+            events,
+            demo=source == _DEMO_SOURCE,
+            benchmark=benchmark,
+            raw=raw,
+            config=config,
+            budget_path=budget_path,
+            figi_cache=figi_cache,
+        )
+        return
+
+    prices: SyntheticPrices | TiingoPrices | PlannedPrices
     resolve_symbol: Callable[[str | None, str | None, str | None], str | None]
     resolution_counts: dict[str, int]
+    make_plan: Callable[[], PricePlan] | None = None
     if source == _DEMO_SOURCE:
         typer.echo("price source: synthetic (offline simulation; demo ticker resolution)")
         prices = SyntheticPrices()
@@ -1227,17 +1266,25 @@ def event_study(
         configured = sources.get(_PRICE_SOURCE_ID)
         if not _gate_price_source(configured):
             raise typer.Exit(code=2)
-        budget_path = budget if budget is not None else _default_price_budget(raw)
+        assert configured is not None  # narrowed by _gate_price_source
         try:
-            prices = TiingoPrices.from_env(raw, sources=sources, budget_path=budget_path)
+            live = TiingoPrices.from_env(raw, sources=sources, budget_path=budget_path)
         except (ApiKeyMissingError, PriceSourceError) as error:
             typer.echo(f"error: {error}", err=True)
             raise typer.Exit(code=2) from None
         typer.echo(f"price source: {_PRICE_SOURCE_ID} (budget {budget_path})")
         typer.echo(f"figi cache: {figi_cache}")
-        resolve_symbol, resolution_counts = _counted_resolution(
-            symbol_for, cached_figi_resolver(figi_cache)
-        )
+        figi = cached_figi_resolver(figi_cache)
+        try:
+            needs = price_needs(events, symbol_for=_counted_resolution(symbol_for, figi)[0])
+            make_plan = partial(_price_plan, needs, benchmark, raw, configured, budget_path)
+            planned = make_plan()
+        except ValueError as error:
+            typer.echo(f"error: {error}", err=True)
+            raise typer.Exit(code=2) from None
+        typer.echo(_plan_totals_line(planned))
+        prices = PlannedPrices(planned.requests, live)
+        resolve_symbol, resolution_counts = _counted_resolution(symbol_for, figi)
 
     try:
         with nullcontext(prices) as price_source:
@@ -1249,7 +1296,12 @@ def event_study(
                 window=(low, high),
                 model=model,
             )
-    except (TermsNotAllowedError, BudgetExceededError, PriceSourceError) as error:
+    except BudgetExceededError as error:
+        typer.echo(f"error: {error}", err=True)
+        if make_plan is not None:
+            typer.echo(_stopped_at_budget(make_plan()), err=True)
+        raise typer.Exit(code=2) from None
+    except (TermsNotAllowedError, PriceSourceError) as error:
         typer.echo(f"error: {error}", err=True)
         raise typer.Exit(code=2) from None
     except PriceFetchError as error:
@@ -1783,13 +1835,15 @@ def _demo_symbol_for(
 def _counted_resolution(
     first: Callable[[str | None, str | None, str | None], str | None],
     fallback: Callable[[str | None, str | None, str | None], str | None] | None = None,
+    trail: list[tuple[str | None, str | None, str]] | None = None,
 ) -> tuple[Callable[[str | None, str | None, str | None], str | None], dict[str, int]]:
     """Wrap symbol resolution so the command can say where each symbol came from.
 
     ``first`` is the venue-based resolver (:func:`etfh.prices.symbol_for`, or the
     demo resolver for ``--source synthetic``); ``fallback`` is the cached
     OpenFIGI resolver the real source adds (D90a). The counts are aggregates over
-    events, so printing them publishes nothing security-level (D79).
+    events, so printing them publishes nothing security-level (D79). ``trail``
+    collects ``(security_id, symbol, path)`` per call for the internal plan.
     """
     counts = {"ticker": 0, "figi": 0, "none": 0}
 
@@ -1799,16 +1853,16 @@ def _counted_resolution(
         exchange: str | None,
     ) -> str | None:
         symbol = first(security_id, security_ticker, exchange)
-        if symbol is not None:
-            counts["ticker"] += 1
-            return symbol
-        if fallback is not None:
+        path = "ticker"
+        if symbol is None and fallback is not None:
             symbol = fallback(security_id, security_ticker, exchange)
-            if symbol is not None:
-                counts["figi"] += 1
-                return symbol
-        counts["none"] += 1
-        return None
+            path = "figi"
+        if symbol is None:
+            path = "none"
+        counts[path] += 1
+        if trail is not None:
+            trail.append((security_id, symbol, path))
+        return symbol
 
     return resolve, counts
 
@@ -1822,6 +1876,168 @@ def _symbol_resolution_line(counts: Mapping[str, int]) -> str:
         f"({counts['ticker']} by ticker, {counts['figi']} by cached OpenFIGI mapping, "
         f"{counts['none']} not resolved)"
     )
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _price_plan(
+    needs: Sequence[tuple[str, date, date]],
+    benchmark: str,
+    raw: Path,
+    source: Source,
+    budget_path: Path,
+) -> PricePlan:
+    """The requests of a live run, against the raw store and budget as they are now."""
+
+    def stored(request: PriceRequest) -> Literal["data", "no_data"] | None:
+        return cached_status(raw, source, request.symbol, request.start, request.end)
+
+    return build_plan(
+        needs,
+        benchmark=benchmark,
+        budget=PriceBudget(budget_path),
+        cache_status=stored,
+        now=_utc_now(),
+    )
+
+
+def _plan_totals_line(plan: PricePlan) -> str:
+    return (
+        f"plan: {len(plan.requests)} request(s), {len(plan.cached)} already in the raw store, "
+        f"{len(plan.pending)} to fetch (--plan lists them)"
+    )
+
+
+def _stopped_at_budget(plan: PricePlan) -> str:
+    schedule = plan.schedule
+    return (
+        f"stopped at the budget: {len(plan.cached)} of {len(plan.requests)} planned request(s) "
+        f"are in the raw store, {len(plan.pending)} left (at least {schedule.runs} more run(s) "
+        f"over {schedule.days} day(s){_month_wait(schedule)}). No results written; run the same "
+        "command again after the limit resets to resume."
+    )
+
+
+def _month_wait(schedule: BudgetSchedule) -> str:
+    if not schedule.month_waits:
+        return ""
+    return f", waiting {schedule.month_waits} calendar month(s) for the symbol limit"
+
+
+def _show_price_plan(
+    events: pl.DataFrame,
+    *,
+    demo: bool,
+    benchmark: str,
+    raw: Path,
+    config: Path,
+    budget_path: Path,
+    figi_cache: Path,
+) -> None:
+    """``event-study --plan``: print what a live run would request. No network.
+
+    The key is not needed and nothing is written, not even the budget file.
+    """
+    configured = load_sources(config / "sources.yaml").get(_PRICE_SOURCE_ID)
+    if configured is None:
+        typer.echo(f"error source={_PRICE_SOURCE_ID}: unknown source", err=True)
+        raise typer.Exit(code=2)
+    trail: list[tuple[str | None, str | None, str]] = []
+    resolve, counts = (
+        _counted_resolution(_demo_symbol_for, trail=trail)
+        if demo
+        else _counted_resolution(symbol_for, cached_figi_resolver(figi_cache), trail)
+    )
+    try:
+        needs = price_needs(events, symbol_for=resolve)
+        plan = _price_plan(needs, benchmark, raw, configured, budget_path)
+    except ValueError as error:
+        typer.echo(f"error: {error}", err=True)
+        raise typer.Exit(code=2) from None
+
+    key = "set" if os.environ.get("TIINGO_API_KEY", "").strip() else "not set"
+    typer.echo("event-study plan: no network, nothing written")
+    if demo:
+        typer.echo(
+            "demo ticker resolution (--source synthetic): a synthetic run makes no requests; "
+            "this shows the plan these symbols would need"
+        )
+    typer.echo(
+        f"price source: {_PRICE_SOURCE_ID} (terms {configured.terms.decision.value}; "
+        f"TIINGO_API_KEY {key})"
+    )
+    typer.echo(f"budget file: {budget_path}")
+    if not demo:
+        typer.echo(f"figi cache: {figi_cache}")
+    typer.echo(f"events: {events.height} ({events.height - len(trail)} without a date)")
+    typer.echo(_symbol_resolution_line(counts))
+    if not demo and counts["none"] and not any(figi_cache.glob("*.json")):
+        typer.echo(
+            "no cached OpenFIGI mappings, so rows without a US ticker stay unresolved; "
+            "`etfh build --openfigi` fills the cache"
+        )
+    for line in _price_plan_lines(plan, trail, benchmark):
+        typer.echo(line)
+
+
+def _price_plan_lines(
+    plan: PricePlan,
+    trail: Sequence[tuple[str | None, str | None, str]],
+    benchmark: str,
+) -> list[str]:
+    """The internal listing: symbols, ranges, unresolved ids and the budget."""
+    paths = {symbol: path for _, symbol, path in trail if symbol is not None}
+    by_ticker = sorted(symbol for symbol, path in paths.items() if path == "ticker")
+    by_figi = sorted(symbol for symbol, path in paths.items() if path == "figi")
+    unresolved = sorted({str(security) for security, symbol, _ in trail if symbol is None})
+    lines = [
+        "internal listing (symbols and ids come from holdings; do not publish)",
+        f"by ticker ({len(by_ticker)}): {', '.join(by_ticker) or '-'}",
+        f"by cached OpenFIGI mapping ({len(by_figi)}): {', '.join(by_figi) or '-'}",
+        f"unresolved securities ({len(unresolved)}): {', '.join(unresolved) or '-'}",
+    ]
+    if not plan.requests:
+        lines.append("requests: none; no event has a price symbol, so a live run fetches nothing")
+        return lines
+    lines.append("requests, in fetch order:")
+    state = {"data": "in raw store", "no_data": "in raw store (no data)"}
+    for request in plan.requests:
+        role = "  benchmark" if request.symbol == benchmark else ""
+        status = plan.cached.get(request)
+        lines.append(
+            f"  {request.symbol:<10} {request.start.isoformat()}..{request.end.isoformat()}  "
+            f"{state[status] if status else 'fetch'}{role}"
+        )
+    pending = len(plan.pending)
+    lines.append(
+        f"requests: {len(plan.requests)} planned, {len(plan.cached)} in the raw store, "
+        f"{pending} to fetch"
+    )
+    lines.append("budget (used now + this plan / limit):")
+    for label, used, added, limit in (
+        ("requests this hour", plan.used.hour_requests, pending, plan.per_hour),
+        ("requests today", plan.used.day_requests, pending, plan.per_day),
+        (
+            "symbols this month",
+            plan.used.month_symbols,
+            plan.new_month_symbols,
+            plan.symbols_per_month,
+        ),
+    ):
+        spare = limit - used - added
+        headroom = f"headroom {spare}" if spare >= 0 else f"over by {-spare}"
+        lines.append(f"  {label}: {used} + {added} / {limit} ({headroom})")
+    schedule = plan.schedule
+    if pending:
+        lines.append(
+            f"schedule: at least {schedule.runs} run(s) over {schedule.days} day(s)"
+            f"{_month_wait(schedule)}; a run now can fetch {schedule.next_run}"
+        )
+    else:
+        lines.append("schedule: nothing to fetch; one run computes the study from the raw store")
+    return lines
 
 
 def _parse_window(value: str, option: str) -> tuple[int, int]:

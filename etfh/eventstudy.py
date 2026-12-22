@@ -24,7 +24,9 @@ Returns
     ``r_t = close_t / close_{t-1} - 1``. A return needs the previous trading
     day's close, so an event whose window starts on the grid's first date cannot
     be measured and is skipped. Closes that are null or not strictly positive
-    are treated as missing.
+    are treated as missing, and so is a return across a hole of more than
+    :data:`MAX_DAY0_LAG` calendar days (the price source may hold separate
+    ranges, one per group of event windows).
 
 Abnormal returns
     ``market_adjusted``: ``AR_t = r_t - r_benchmark,t``. No estimation is
@@ -155,6 +157,8 @@ __all__ = [
     "SUB_WINDOWS",
     "EventStudyResult",
     "PriceSource",
+    "price_needs",
+    "price_window",
     "run_event_study",
     "write_outputs",
 ]
@@ -386,6 +390,30 @@ class _UsedEvent:
     ars: list[float]
 
 
+def price_window(known_date: date) -> tuple[date, date]:
+    """The calendar range of closes the study wants around one event."""
+    return known_date - _PAD_BEFORE, known_date + _PAD_AFTER
+
+
+def price_needs(
+    events: pl.DataFrame,
+    *,
+    symbol_for: Callable[[str | None, str | None, str | None], str | None],
+) -> list[tuple[str, date, date]]:
+    """One ``(symbol, start, end)`` per event :func:`run_event_study` would price.
+
+    Events without a date or without a symbol need no prices. The benchmark is
+    not listed: it is needed wherever any of these windows is.
+    """
+    dated, _, _ = _ordered_events(events)
+    needs: list[tuple[str, date, date]] = []
+    for event in dated:
+        symbol = symbol_for(event.security_id, event.security_ticker, event.exchange)
+        if symbol is not None:
+            needs.append((symbol, *price_window(event.known_date)))
+    return needs
+
+
 def run_event_study(
     events: pl.DataFrame,
     prices: PriceSource,
@@ -453,8 +481,8 @@ def run_event_study(
     if not all_candidates:
         return empty()
 
-    start = min(event.known_date for event, _ in all_candidates) - _PAD_BEFORE
-    end = max(event.known_date for event, _ in all_candidates) + _PAD_AFTER
+    start, _ = price_window(min(event.known_date for event, _ in all_candidates))
+    _, end = price_window(max(event.known_date for event, _ in all_candidates))
     symbols = sorted({benchmark, *(symbol for _, symbol in all_candidates)})
     frame = _price_rows(prices.daily_closes(symbols, start, end))
     grid = _build_grid(frame, benchmark)
@@ -815,7 +843,7 @@ def _build_grid(frame: pl.DataFrame, benchmark: str) -> _Grid:
     for position in range(1, len(closes)):
         previous = closes[position - 1]
         current = closes[position]
-        if previous is None or current is None:
+        if previous is None or current is None or _spans_gap(dates, position):
             returns.append(None)
         else:
             returns.append(current / previous - 1.0)
@@ -824,6 +852,15 @@ def _build_grid(frame: pl.DataFrame, benchmark: str) -> _Grid:
         index={day: position for position, day in enumerate(dates)},
         returns=returns,
     )
+
+
+def _spans_gap(dates: list[date], position: int) -> bool:
+    """True when the previous grid date is too far back to give a daily return.
+
+    A price source may hold separate ranges (:mod:`etfh.prices.plan`); the step
+    from the end of one to the start of the next is not one day's move.
+    """
+    return (dates[position] - dates[position - 1]).days > MAX_DAY0_LAG
 
 
 def _closes_by_symbol(frame: pl.DataFrame, symbols: Sequence[str]) -> dict[str, dict[date, float]]:
@@ -860,7 +897,7 @@ def _series(closes: dict[date, float] | None, grid: _Grid) -> _Series | None:
     for position in range(1, len(aligned)):
         previous = aligned[position - 1]
         current = aligned[position]
-        if previous is None or current is None:
+        if previous is None or current is None or _spans_gap(grid.dates, position):
             returns.append(None)
         else:
             returns.append(current / previous - 1.0)

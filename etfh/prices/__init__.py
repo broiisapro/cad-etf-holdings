@@ -13,6 +13,14 @@ from __future__ import annotations
 
 from etfh.prices.budget import BudgetExceededError, PriceBudget, PriceBudgetUsage
 from etfh.prices.frames import CLOSE_SCHEMA, closes_frame
+from etfh.prices.plan import (
+    BudgetSchedule,
+    PlannedPrices,
+    PricePlan,
+    PriceRequest,
+    build_plan,
+    merge_windows,
+)
 from etfh.prices.symbols import cached_figi_resolver, symbol_for
 from etfh.prices.synthetic import SyntheticPrices
 from etfh.prices.tiingo import (
@@ -20,19 +28,27 @@ from etfh.prices.tiingo import (
     PriceFetchError,
     PriceSourceError,
     TiingoPrices,
+    cached_status,
 )
 
 __all__ = [
     "CLOSE_SCHEMA",
     "ApiKeyMissingError",
     "BudgetExceededError",
+    "BudgetSchedule",
+    "PlannedPrices",
     "PriceBudget",
     "PriceBudgetUsage",
     "PriceFetchError",
+    "PricePlan",
+    "PriceRequest",
     "PriceSourceError",
     "SyntheticPrices",
     "TiingoPrices",
+    "build_plan",
     "cached_figi_resolver",
+    "cached_status",
     "closes_frame",
+    "merge_windows",
     "symbol_for",
 ]

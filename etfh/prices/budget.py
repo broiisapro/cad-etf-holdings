@@ -84,6 +84,10 @@ class PriceBudget:
             month_symbols=len(self._symbols(state, moment)),
         )
 
+    def month_symbols(self, *, now: datetime | None = None) -> frozenset[str]:
+        """The symbols already counted in the calendar month of ``now``."""
+        return frozenset(self._symbols(self._load(), self._now(now)))
+
     def check(self, symbols: Sequence[str], *, now: datetime | None = None) -> None:
         """Raise :class:`BudgetExceededError` if ``symbols`` would exceed a limit."""
         self._reserve(symbols, now=now)

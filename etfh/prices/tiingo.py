@@ -36,6 +36,11 @@ the terms gate (D3), honours robots.txt (D46) and a one-second host interval
 (D4). Budget accounting counts one request per symbol fetch; retries inside
 the client are not counted again, so the meter is a guard against the plan
 limits rather than an audit trail of HTTP attempts.
+
+A stored response answers a later call when the range it asked for covers the
+new one, counting only days before the day it was fetched: that day and later
+were not final yet. A stored ``404`` answers too ("no data"), so an unknown
+ticker is not paid for again.
 """
 
 from __future__ import annotations
@@ -45,24 +50,27 @@ import logging
 import math
 import os
 from collections.abc import Callable, Mapping, Sequence
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import parse_qs, quote, urlsplit
 
+import httpx
 import polars as pl
 
-from etfh.http import PoliteClient
+from etfh.http import HTTPRetryError, PoliteClient, RobotsDisallowedError
 from etfh.prices.budget import PriceBudget
 from etfh.prices.frames import closes_frame
 from etfh.registry import Source, require_collectable
 from etfh.storage import RawStore, read_meta
+from etfh.types import RawFile
 
 __all__ = [
     "ApiKeyMissingError",
     "PriceFetchError",
     "PriceSourceError",
     "TiingoPrices",
+    "cached_status",
 ]
 
 _LOGGER = logging.getLogger(__name__)
@@ -118,7 +126,7 @@ class TiingoPrices:
         self.raw_root = Path(raw_root)
         self._client = client
         self._owns_client = client is None
-        self._clock = clock if clock is not None else (lambda: datetime.now(UTC))
+        self._clock = clock if clock is not None else _utc_now
         self._store = store if store is not None else RawStore(self.raw_root)
 
     @classmethod
@@ -189,72 +197,50 @@ class TiingoPrices:
 
     def _fetch(self, symbol: str, start: date, end: date) -> list[dict[str, Any]]:
         url = self._url(symbol, start, end)
+        client = self._polite()
         self._budget.consume([symbol], now=self._now())
-        response = self._polite().get(
-            url,
-            source=self._source,
-            headers={
-                "Authorization": f"Token {self._key}",
-                "Content-Type": "application/json",
-            },
-        )
-        stored = self._store.write(
-            response.content,
-            source_id=SOURCE_ID,
-            issuer=self._source.issuer,
-            fund_ticker=symbol,
-            url=url,
-            fetched_at=self._now(),
-            ext="json",
-            content_type=response.headers.get("content-type", "application/json"),
-            as_of_hint=end,
-            http_status=response.status_code,
-        )
+        try:
+            response = client.get(
+                url,
+                source=self._source,
+                headers={
+                    "Authorization": f"Token {self._key}",
+                    "Content-Type": "application/json",
+                },
+            )
+        except (HTTPRetryError, RobotsDisallowedError, httpx.HTTPError) as error:
+            raise PriceFetchError(f"tiingo {symbol}: request failed: {error}") from error
+        fetched_at = self._now()
+
+        def store(as_of_hint: date) -> RawFile:
+            return self._store.write(
+                response.content,
+                source_id=SOURCE_ID,
+                issuer=self._source.issuer,
+                fund_ticker=symbol,
+                url=url,
+                fetched_at=fetched_at,
+                ext="json",
+                content_type=response.headers.get("content-type", "application/json"),
+                as_of_hint=as_of_hint,
+                http_status=response.status_code,
+            )
+
+        stored = store(end)
+        if stored.url != url or stored.fetched_at.date() <= end < fetched_at.date():
+            # The same bytes were already stored, but for another range or
+            # before this one was over. Record this answer too, under the fetch
+            # date, or it would be requested again on every run.
+            stored = store(fetched_at.date())
         if response.status_code == 404:
             _LOGGER.info("tiingo has no price data for %s (HTTP 404)", symbol)
             return []
         if response.status_code >= 400:
             raise PriceFetchError(f"tiingo {symbol}: HTTP {response.status_code} from {url}")
-        return self._items(stored.path)
-
-    def _items(self, path: Path) -> list[dict[str, Any]]:
-        try:
-            payload = json.loads(path.read_bytes())
-        except (OSError, json.JSONDecodeError) as error:
-            raise PriceFetchError(f"tiingo response {path.name} is not readable JSON") from error
-        return self._dict_items(payload, path.name)
-
-    @staticmethod
-    def _dict_items(payload: object, label: str) -> list[dict[str, Any]]:
-        if not isinstance(payload, list):
-            raise PriceFetchError(f"tiingo response {label} is not a JSON array of daily rows")
-        return [item for item in payload if isinstance(item, dict)]
+        return _read_items(stored.path)
 
     def _cached(self, symbol: str, start: date, end: date) -> list[dict[str, Any]] | None:
-        """Return a stored response whose requested range covers ``[start, end]``."""
-        directory = self.raw_root / self._source.issuer / symbol
-        if not directory.is_dir():
-            return None
-        for meta_path in sorted(directory.glob(f"*/*{_META_SUFFIX}"), reverse=True):
-            try:
-                meta = read_meta(meta_path)
-            except (OSError, ValueError, json.JSONDecodeError):
-                continue
-            if meta.get("source_id") != SOURCE_ID:
-                continue
-            if meta.get("http_status") not in (None, 200):
-                continue
-            covered = _covered_range(str(meta.get("url", "")))
-            if covered is None or covered[0] > start or covered[1] < end:
-                continue
-            data_path = meta_path.with_name(meta_path.name[: -len(_META_SUFFIX)] + ".json")
-            if not data_path.is_file():
-                continue
-            try:
-                return self._items(data_path)
-            except PriceFetchError:
-                continue
-        return None
+        return _cached_items(self.raw_root, self._source.issuer, symbol, start, end)
 
     def _rows(
         self,
@@ -293,6 +279,74 @@ class TiingoPrices:
         if moment.tzinfo is None:
             raise ValueError("the price clock must return a timezone-aware datetime")
         return moment.astimezone(UTC)
+
+
+def cached_status(
+    raw_root: str | Path, source: Source, symbol: str, start: date, end: date
+) -> Literal["data", "no_data"] | None:
+    """What the raw store already holds for one request, without any network.
+
+    ``None`` means a run has to fetch it; ``no_data`` means Tiingo already
+    answered that it has nothing for the symbol in that range.
+    """
+    items = _cached_items(Path(raw_root), source.issuer, symbol.strip().upper(), start, end)
+    if items is None:
+        return None
+    return "data" if items else "no_data"
+
+
+def _cached_items(
+    raw_root: Path, issuer: str, symbol: str, start: date, end: date
+) -> list[dict[str, Any]] | None:
+    """The newest stored response that answers ``[start, end]``, or ``None``."""
+    directory = raw_root / issuer / symbol
+    if not directory.is_dir():
+        return None
+    metas = sorted(
+        directory.glob(f"*/*{_META_SUFFIX}"),
+        key=lambda path: (path.name, path.parent.name),
+        reverse=True,
+    )
+    for meta_path in metas:
+        try:
+            meta = read_meta(meta_path)
+        except (OSError, ValueError):
+            continue
+        if meta.get("source_id") != SOURCE_ID:
+            continue
+        status = meta.get("http_status")
+        if status not in (None, 200, 404):
+            continue
+        covered = _covered_range(str(meta.get("url", "")))
+        fetched_on = _row_date(meta.get("fetched_at"))
+        if covered is None or fetched_on is None:
+            continue
+        if covered[0] > start or min(covered[1], fetched_on - timedelta(days=1)) < end:
+            continue
+        data_path = meta_path.with_name(meta_path.name[: -len(_META_SUFFIX)] + ".json")
+        if not data_path.is_file():
+            continue
+        if status == 404:
+            return []
+        try:
+            return _read_items(data_path)
+        except PriceFetchError:
+            continue
+    return None
+
+
+def _read_items(path: Path) -> list[dict[str, Any]]:
+    try:
+        payload = json.loads(path.read_bytes())
+    except (OSError, json.JSONDecodeError) as error:
+        raise PriceFetchError(f"tiingo response {path.name} is not readable JSON") from error
+    if not isinstance(payload, list):
+        raise PriceFetchError(f"tiingo response {path.name} is not a JSON array of daily rows")
+    return [item for item in payload if isinstance(item, dict)]
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
 
 
 def _row_date(value: object) -> date | None:
