@@ -209,6 +209,36 @@ tbody tr:nth-child(even) {
 th.num {
   text-align: right;
 }
+.spark {
+  vertical-align: middle;
+  white-space: nowrap;
+}
+.sparkline {
+  display: block;
+  overflow: visible;
+}
+.spark-line {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.spark-dot {
+  fill: var(--accent);
+}
+@media (forced-colors: active) {
+  .spark-line {
+    stroke: CanvasText;
+  }
+  .spark-dot {
+    fill: CanvasText;
+  }
+}
+.undisclosed {
+  color: var(--muted);
+  font-weight: 400;
+}
 .id,
 code {
   font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
