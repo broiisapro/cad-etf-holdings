@@ -3,9 +3,10 @@
 The static download URL never changes, and the CSV itself has no date. The
 fund page states the holdings date ("Holdings As at October 07, 2026"), so the
 collector fetches the page first and records that date as the raw file's
-as-of hint. The CSV request is conditional so an unchanged file produces a 304
-and no new version. The source's recorded minimum interval is 10 seconds;
-``PoliteClient`` enforces it and tests use the injectable clock.
+as-of hint. The page is saved for the metrics pass, which reads the same one
+(``_evolve_page``). The CSV request is conditional so an unchanged file
+produces a 304 and no new version. The source's recorded minimum interval is
+10 seconds; ``PoliteClient`` enforces it and tests use the injectable clock.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from pathlib import Path
 
 import httpx
 
+from etfh.collect._evolve_page import product_page_url, save_product_page
 from etfh.collect.registry import CollectError
 from etfh.http import HTTPRetryError, PoliteClient
 from etfh.registry import Fund, Source, load_sources
@@ -26,7 +28,6 @@ __all__ = ["COLLECTORS", "EvolveCollector", "holdings_date_from_page", "holdings
 
 _SOURCE_ID = "evolve_daily"
 _FILE_URL = "https://evolveetfs.com/wp-content/uploads/holdings/{ticker}.csv"
-_PAGE_URL = "https://evolveetfs.com/product/{slug}"
 _CONFIG_PATH = Path("config/sources.yaml")
 _DATE_FORMATS = ("%B %d, %Y", "%b %d, %Y")
 _TAGS = re.compile(r"<[^>]+>")
@@ -105,9 +106,10 @@ class EvolveCollector:
         """Fetch the page's holdings date, then the CSV it links to."""
         source = self._resolve_source(fund)
         stem = holdings_file_ticker(fund)
-        page_url = _PAGE_URL.format(slug=stem.lower())
+        page_url = product_page_url(fund)
         file_url = _FILE_URL.format(ticker=stem)
         page = self._get(client, source, page_url, fund)
+        save_product_page(store, page, url=page_url, day=day, fetched_at=datetime.now(UTC))
         as_of_hint = holdings_date_from_page(page.text)
         if as_of_hint is None:
             raise CollectError(

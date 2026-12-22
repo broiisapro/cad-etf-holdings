@@ -1754,8 +1754,13 @@ def _collect_pair(
         typer.echo(f"skipped: terms source={source_id} fund={fund.ticker} ({error})")
         report.skipped(source_id)
         return False
-    # The store hands back the old version when the bytes did not change.
-    report.answered(source_id, new=any(raw.fetched_at >= started for raw in files))
+    # The store hands back the old version when the bytes did not change. A page
+    # saved by an earlier command keeps that fetch time, so there any file is new.
+    if getattr(collector, "reused_page", False):
+        new = bool(files)
+    else:
+        new = any(raw.fetched_at >= started for raw in files)
+    report.answered(source_id, new=new)
     if not files:
         typer.echo(f"unchanged source={source_id} fund={fund.ticker}")
     elif len(files) == 1:
