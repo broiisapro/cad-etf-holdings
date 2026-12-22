@@ -27,6 +27,7 @@ COLLECT_WORKFLOW = WORKFLOWS / "collect.yml"
 PAGES_WORKFLOW = WORKFLOWS / "pages.yml"
 ENV_BIN = Path("/usr/bin/env")
 BASH = Path("/bin/bash")
+ACTION_PINS = json.loads((OPS_DIR / "action_pins.json").read_text(encoding="utf-8"))
 
 _RUN_URL_ONE = "https://github.com/fixture/repo/actions/runs/101"
 _RUN_URL_TWO = "https://github.com/fixture/repo/actions/runs/202"
@@ -658,7 +659,8 @@ def test_collect_workflow_checks_staleness_after_data_checkout() -> None:
     data_checkout = next(
         step
         for step in steps
-        if step.get("uses") == "actions/checkout@v7" and step.get("with", {}).get("path") == "data"
+        if step.get("uses") == f"actions/checkout@{ACTION_PINS['actions/checkout']}"
+        and step.get("with", {}).get("path") == "data"
     )
     collect_step = next(step for step in steps if "ops/actions_collect.sh" in step.get("run", ""))
     assert steps.index(data_checkout) < steps.index(staleness[0]) < steps.index(collect_step)
