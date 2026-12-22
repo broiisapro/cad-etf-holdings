@@ -4,13 +4,19 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import duckdb
 import pytest
 
+from etfh import qa
+from etfh.build import build, connect
 from etfh.parse.qpd_pdf import QpdPdfParser
 from etfh.schema import ParsedHoldings
+from etfh.storage import RawStore
 from etfh.types import ParsedFile
+from tests._build_helpers import CONFIG_DIR
 from tests._qpd_helpers import (
     raw_file_for_pdf,
+    seed_qpd_raw,
     write_purpose_overweight_lookalike,
     write_qpd_pdf,
 )
@@ -107,3 +113,29 @@ def test_securities_named_after_metals_stay_securities(tmp_path: Path, name: str
     parsed = _parse_table(tmp_path, [(name, "99.00")], total="99.00")
     assert parsed.frame["asset_class"].to_list() == ["equity"]
     assert _commodity_notes(parsed) == []
+
+
+def test_qa_counts_quarterly_bullion_as_physical_commodity_lines(tmp_path: Path) -> None:
+    raw_root = tmp_path / "raw"
+    seed_qpd_raw(
+        RawStore(raw_root),
+        write_purpose_overweight_lookalike(tmp_path / "bars.pdf"),
+        source_id="purpose_qpd",
+        issuer="purpose",
+        ticker="KILO",
+    )
+    result = build(raw_root, tmp_path / "out", config_dir=CONFIG_DIR)
+    connection: duckdb.DuckDBPyConnection = connect(result.db_path, read_only=True)
+    try:
+        events = connection.execute(
+            "SELECT severity, detail FROM qa_events WHERE \"check\" = 'commodity_quantity'"
+        ).fetchall()
+        summary = qa.summarize(connection)
+    finally:
+        connection.close()
+    assert result.n_included_files == 1
+    assert events == [("info", "Gold Bars")]
+    assert summary.physical_commodity_lines.rows == 1
+    assert summary.physical_commodity_lines.weight_sum == pytest.approx(1.0)
+    assert summary.unmatched_rows == 0
+    assert "physical commodity lines: 1 rows, Σ weight 1.0000" in qa.render(summary)
