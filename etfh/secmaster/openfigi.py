@@ -29,6 +29,10 @@ The lookup is optional enrichment, off by default: nothing constructs a
 :class:`~etfh.secmaster.resolve.SecurityMaster`. Lookups are cached on disk
 keyed by ``(idType, value, micCode, exchCode)``, and every network call goes
 through an ``httpx`` transport that tests replace with ``httpx.MockTransport``.
+Each cache entry also stores every listing row of the mapping answer
+(``listings``: ticker, exchange code, composite FIGI, market sector and
+security type) next to the chosen composite. Cache files written before the
+``listings`` key existed stay readable unchanged and yield no listings.
 """
 
 from __future__ import annotations

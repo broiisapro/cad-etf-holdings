@@ -3,8 +3,8 @@
 The public API is re-exported here. Identifier primitives (issue #21),
 reviewed overrides and row resolution (issue #22), the unmatched report with
 fuzzy proposals (issue #23), the optional cached OpenFIGI lookup (issue #24),
-Bloomberg exchange/composite codes (issue #73) and the optional composite-FIGI
-ids (issue #74) are all in.
+Bloomberg exchange/composite codes (issue #73), the optional composite-FIGI
+ids (issue #74) and the cached OpenFIGI listing rows (issue #214) are all in.
 """
 
 from __future__ import annotations
