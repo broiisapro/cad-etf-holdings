@@ -1199,3 +1199,35 @@ def test_weight_after_is_required_and_must_be_finite_for_size_buckets() -> None:
         run_event_study(
             _events(infinite_row), prices, symbol_for=_mapper({"ISIN:AAA": "AAA"}), placebo=2
         )
+
+
+def test_written_summary_carries_robustness_aggregates_without_identifiers(
+    tmp_path: Path,
+) -> None:
+    events, mapping = _synthetic_events(6)
+    result = run_event_study(
+        events,
+        SyntheticPrices(seed=7),
+        symbol_for=_mapper(mapping),
+        window=(0, 3),
+        placebo=6,
+        bootstrap=100,
+        seed=7,
+    )
+    written = write_outputs(result, tmp_path / "robust")
+    document = json.loads((tmp_path / "robust" / "summary.json").read_text(encoding="utf-8"))
+    assert list(document["windows"]) == ["[0,1]"]
+    assert list(document["placebo"]["windows"]) == ["[0,1]"]
+    assert document["placebo"]["n_pseudo"] == 36
+    assert all(list(bucket["windows"]) == ["[0,1]"] for bucket in document["size_buckets"].values())
+    assert [path.name for path in written] == [
+        "car_by_day.csv",
+        "per_event.internal.csv",
+        "summary.json",
+    ]
+    public_text = (tmp_path / "robust" / "summary.json").read_text(encoding="utf-8")
+    public_text += (tmp_path / "robust" / "car_by_day.csv").read_text(encoding="utf-8")
+    for identifier in ("FNDS", "ISIN:SYNTH", "Fictional Synthetic", "SYN00"):
+        assert identifier not in public_text
+    internal_text = (tmp_path / "robust" / "per_event.internal.csv").read_text(encoding="utf-8")
+    assert "ISIN:SYNTH000" in internal_text
