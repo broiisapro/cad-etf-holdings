@@ -19,6 +19,13 @@
 # markdown report is appended to $GITHUB_STEP_SUMMARY when the runner sets it;
 # derived aggregates go to $RUNNER_TEMP/aggregates for the workflow artifact.
 #
+# Before the build, `etfh sources --health` says how current every daily source
+# is (counts and dates only); the table goes to the job summary. When the
+# workflow also sets ETFH_RUN_URL and GITHUB_TOKEN, ops/alert_issue.sh keeps one
+# tracking issue per stale source (key source-<id>) and closes it on recovery.
+# A stale source alone does not turn the run red, so a known outage cannot hide
+# a new failure.
+#
 # Requires ETFH_USER_AGENT, ETFH_GIT_NAME and ETFH_GIT_EMAIL (repository
 # variables in the workflow; identity is passed with `git -c`, so no git config
 # is ever changed and D14 holds). Written for Linux and macOS: no GNU-only
@@ -122,6 +129,50 @@ note_failure() {
     COLLECT_FAILED="$COLLECT_FAILED $1"
 }
 
+# One tracking issue per stale daily source (issue #250). alert_issue.sh
+# comments once per distinct link, so the link of a stale source names the ISO
+# week, not the run: one comment a week however often the workflow runs.
+# Its stdin is closed so that gh cannot swallow the rest of the report.
+alert_sources() {
+    local report="$1" line source_id title week_url status=0
+    week_url="${ETFH_RUN_URL%/runs/*}/workflows/collect.yml?week=$(date -u +%G-W%V)"
+    while IFS= read -r line; do
+        case "$line" in
+            "health: source="*) ;;
+            *) continue ;;
+        esac
+        source_id="${line#health: source=}"
+        source_id="${source_id%% *}"
+        title="Daily source $source_id has stopped delivering"
+        case "$line" in
+            *" status=stale")
+                ops/alert_issue.sh open "source-$source_id" "$title" "$week_url" </dev/null ||
+                    status=1
+                ;;
+            *" status=ok")
+                ops/alert_issue.sh close "source-$source_id" "$title" "$ETFH_RUN_URL" </dev/null ||
+                    status=1
+                ;;
+        esac
+    done <<<"$report"
+    return "$status"
+}
+
+# Judged on today's date, also when an older DATE was collected.
+report_sources() {
+    local report table
+    report="$(uv run etfh sources --health --raw "$RAW" --date today)" || return 1
+    printf '%s\n' "$report"
+    if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+        table="$(uv run etfh sources --health --raw "$RAW" --date today --format markdown)" ||
+            return 1
+        printf '%s\n\n' "$table" >> "$GITHUB_STEP_SUMMARY"
+    fi
+    if [ -n "${ETFH_RUN_URL:-}" ]; then
+        alert_sources "$report" || return 1
+    fi
+}
+
 echo "etfh: collect start $DATE data=$DATA $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 DAILY_LOG="$RUNNER_TEMP/collect-daily.log"
 uv run etfh collect --kind daily --max-minutes "$DAILY_MAX_MINUTES" --date "$DATE" --raw "$RAW" |
@@ -148,6 +199,9 @@ if [ "$QUARTERLY_MINUTES" -gt 0 ]; then
 else
     echo "etfh: quarterly pass skipped: $((SECONDS / 60)) min already elapsed"
 fi
+
+# Before the build, so a build failure cannot hide a source that went quiet.
+report_sources || note_failure "source-health" "$?"
 
 uv run etfh build --raw "$RAW" --out "$BUILD_DIR"
 

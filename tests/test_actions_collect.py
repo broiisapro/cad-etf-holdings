@@ -14,11 +14,14 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+from tests.test_ops_alerts import _FAKE_GH
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 OPS_DIR = REPO_ROOT / "ops"
@@ -67,12 +70,14 @@ day=""
 kind=""
 raw=""
 out=""
+format=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --date) day="${2:-}"; shift 2 ;;
         --kind) kind="${2:-}"; shift 2 ;;
         --raw) raw="${2:-}"; shift 2 ;;
         --out) out="${2:-}"; shift 2 ;;
+        --format) format="${2:-}"; shift 2 ;;
         *) shift ;;
     esac
 done
@@ -94,6 +99,14 @@ case "$command" in
         exit "${ETFH_TEST_DAILY_EXIT:-0}"
         ;;
     collect-aum)
+        ;;
+    sources)
+        if [ "$format" = "markdown" ]; then
+            printf '%s' "${ETFH_TEST_HEALTH_MARKDOWN-}"
+        else
+            printf '%s' "${ETFH_TEST_HEALTH-}"
+        fi
+        exit "${ETFH_TEST_HEALTH_EXIT:-0}"
         ;;
     build)
         mkdir -p "$out"
@@ -165,7 +178,7 @@ def _sandbox(tmp_path: Path) -> Sandbox:
     bin_dir = tmp_path / "bin"
     (repo / "ops").mkdir(parents=True)
     bin_dir.mkdir()
-    for name in ("actions_collect.sh", "collect_budget.sh"):
+    for name in ("actions_collect.sh", "alert_issue.sh", "collect_budget.sh"):
         shutil.copy(OPS_DIR / name, repo / "ops" / name)
     _write_executable(bin_dir / "uv", _UV_SHIM)
     _write_executable(bin_dir / "etfh", _ETFH_SHIM)
@@ -297,6 +310,8 @@ def test_collects_verifies_pushes_builds_and_reports_in_order(tmp_path: Path) ->
         f"run python -m etfh.rawcheck verify {data}/raw",
         f"run etfh collect --kind quarterly --max-minutes 27 --date {_DAY} --raw {data}/raw",
         f"run python -m etfh.rawcheck verify {data}/raw",
+        f"run etfh sources --health --raw {data}/raw --date today",
+        f"run etfh sources --health --raw {data}/raw --date today --format markdown",
         f"run etfh build --raw {data}/raw --out {runner}/build",
         f"run etfh qa --db {runner}/build/etfh.duckdb --format markdown",
         f"run etfh export --db {runner}/build/etfh.duckdb --out {runner}/aggregates --asof {_DAY}",
@@ -323,7 +338,7 @@ def test_collects_verifies_pushes_builds_and_reports_in_order(tmp_path: Path) ->
         )
         assert config.returncode != 0, f"{key} was written to the data checkout config"
 
-    assert sandbox.summary.read_text(encoding="utf-8") == _QA_MARKDOWN
+    assert sandbox.summary.read_text(encoding="utf-8").endswith(_QA_MARKDOWN)
     aggregates = runner / "aggregates" / "concentration.csv"
     assert aggregates.is_file()
     assert "SYNA" in aggregates.read_text(encoding="utf-8")
@@ -395,7 +410,8 @@ def test_build_failure_keeps_the_pushed_files_and_skips_qa(tmp_path: Path) -> No
     tracked = _git("ls-tree", "-r", "--name-only", "main", cwd=sandbox.origin).splitlines()
     assert f"raw/synthetic/SYNA/{_DAY}/20261023T120000Z.csv" in tracked
     assert not any(call.startswith("run etfh qa") for call in _uv_calls(sandbox))
-    assert not sandbox.summary.exists()
+    # No QA report; the source health table is written before the build.
+    assert not sandbox.summary.read_text(encoding="utf-8").strip()
 
 
 def test_nothing_to_commit_is_fine(tmp_path: Path) -> None:
@@ -462,6 +478,94 @@ def test_without_a_job_summary_the_report_goes_to_stdout(tmp_path: Path) -> None
     assert result.returncode == 0, result.stderr
     assert _QA_MARKDOWN.strip() in result.stdout
     assert not sandbox.summary.exists()
+
+
+# ---------------------------------------------------------------------------
+# Stale daily sources (issue #250)
+# ---------------------------------------------------------------------------
+
+_RUN_URL = "https://github.com/fixture/repo/actions/runs/101"
+_STALE = (
+    "health: source=purpose_daily newest=2026-10-28 age_business_days=39 "
+    "funds_current=0/12 status=stale\n"
+)
+_CURRENT = (
+    "health: source=bmo_daily newest=2026-10-22 age_business_days=1 funds_current=16/16 status=ok\n"
+)
+_TABLE = "## Source health\n\n| purpose_daily | stale |\n"
+
+
+def _alerting(sandbox: Sandbox, health: str, run: int = 101) -> subprocess.CompletedProcess[str]:
+    _write_executable(sandbox.bin_dir / "gh", f"#!{sys.executable}\n{_FAKE_GH}")
+    return _run(
+        sandbox,
+        extra_env={
+            "ETFH_TEST_HEALTH": health,
+            "ETFH_TEST_HEALTH_MARKDOWN": _TABLE,
+            "ETFH_FAKE_GH_STATE": str(sandbox.home / "issues.json"),
+            "GITHUB_TOKEN": "fixture-token",
+            "ETFH_RUN_URL": _RUN_URL.replace("101", str(run)),
+        },
+    )
+
+
+def _alert_issues(sandbox: Sandbox) -> list[dict[str, Any]]:
+    state = sandbox.home / "issues.json"
+    if not state.is_file():
+        return []
+    issues: list[dict[str, Any]] = json.loads(state.read_text(encoding="utf-8"))["issues"]
+    return issues
+
+
+def test_a_stale_source_opens_one_issue_and_the_run_stays_green(tmp_path: Path) -> None:
+    sandbox = _sandbox(tmp_path)
+    first = _alerting(sandbox, _CURRENT + _STALE)
+    assert first.returncode == 0, first.stderr
+    second = _alerting(sandbox, _CURRENT + _STALE, run=102)
+    assert second.returncode == 0, second.stderr
+
+    [issue] = _alert_issues(sandbox)
+    assert issue["title"] == "Daily source purpose_daily has stopped delivering"
+    assert "<!-- ops-alert key: source-purpose_daily -->" in issue["body"]
+    assert issue["state"] == "open"
+    # Two runs in one week: one comment, linked to the workflow and the week.
+    [comment] = issue["comments"]
+    assert re.search(r"actions/workflows/collect\.yml\?week=\d{4}-W\d{2}\n", comment)
+    summary = sandbox.summary.read_text(encoding="utf-8")
+    assert summary.startswith(f"{_TABLE}\n{_QA_MARKDOWN}")
+
+
+def test_a_recovered_source_closes_its_issue(tmp_path: Path) -> None:
+    sandbox = _sandbox(tmp_path)
+    assert _alerting(sandbox, _STALE).returncode == 0
+    recovered = _alerting(sandbox, _STALE.replace("status=stale", "status=ok"), run=102)
+    assert recovered.returncode == 0, recovered.stderr
+
+    [issue] = _alert_issues(sandbox)
+    assert issue["state"] == "closed"
+    assert issue["comments"][-1].startswith("recovered in ")
+    assert "/actions/runs/102" in issue["comments"][-1]
+
+
+def test_a_hand_run_reports_health_without_touching_issues(tmp_path: Path) -> None:
+    sandbox = _sandbox(tmp_path)
+    result = _run(sandbox, extra_env={"ETFH_TEST_HEALTH": _STALE})
+    assert result.returncode == 0, result.stderr
+    assert _STALE.strip() in result.stdout
+    assert _alert_issues(sandbox) == []
+
+
+def test_a_broken_alert_turns_the_run_red_after_the_push(tmp_path: Path) -> None:
+    sandbox = _sandbox(tmp_path)
+    result = _run(
+        sandbox,
+        extra_env={"ETFH_TEST_HEALTH": _STALE, "ETFH_RUN_URL": _RUN_URL},  # no token
+    )
+    assert result.returncode == 1
+    assert "collection step(s) failed: source-health" in result.stdout
+    tracked = _git("ls-tree", "-r", "--name-only", "main", cwd=sandbox.origin).splitlines()
+    assert f"raw/synthetic/SYNA/{_DAY}/20261023T120000Z.csv" in tracked
+    assert any(call.startswith("run etfh export") for call in _uv_calls(sandbox))
 
 
 # ---------------------------------------------------------------------------
@@ -546,6 +650,10 @@ def test_workflow_runs_the_ops_script_with_the_documented_environment() -> None:
     assert step["env"]["ETFH_GIT_NAME"] == "${{ vars.ETFH_GIT_NAME }}"
     assert step["env"]["ETFH_GIT_EMAIL"] == "${{ vars.ETFH_GIT_EMAIL }}"
     assert step["env"]["OPENFIGI_API_KEY"] == "${{ secrets.OPENFIGI_API_KEY }}"
+    assert step["env"]["GITHUB_TOKEN"] == "${{ github.token }}"
+    assert step["env"]["ETFH_RUN_URL"] == (
+        "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+    )
 
 
 def test_workflow_artifact_holds_only_derived_aggregates() -> None:
