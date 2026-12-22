@@ -1182,3 +1182,20 @@ def test_placebo_k_must_be_positive() -> None:
             symbol_for=_mapper({}),
             placebo=0,
         )
+
+
+def test_weight_after_is_required_and_must_be_finite_for_size_buckets() -> None:
+    prices = FakePrices(pl.DataFrame(schema=PRICE_SCHEMA))
+    missing = _events(_event("FNDA", "ISIN:AAA", _SYNTHETIC_DAY)).drop("weight_after")
+    with pytest.raises(ValueError, match="weight_after"):
+        run_event_study(missing, prices, symbol_for=_mapper({"ISIN:AAA": "AAA"}), placebo=2)
+    nan_row = _event("FNDA", "ISIN:AAA", _SYNTHETIC_DAY, weight_after=float("nan"))
+    with pytest.raises(ValueError, match="weight_after"):
+        run_event_study(
+            _events(nan_row), prices, symbol_for=_mapper({"ISIN:AAA": "AAA"}), placebo=2
+        )
+    infinite_row = _event("FNDA", "ISIN:AAA", _SYNTHETIC_DAY, weight_after=float("inf"))
+    with pytest.raises(ValueError, match="weight_after"):
+        run_event_study(
+            _events(infinite_row), prices, symbol_for=_mapper({"ISIN:AAA": "AAA"}), placebo=2
+        )
