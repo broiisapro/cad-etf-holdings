@@ -55,6 +55,11 @@ case "${1:-}" in
         ;;
     build) exit "${ETFH_TEST_BUILD_EXIT:-0}" ;;
     qa) exit "${ETFH_TEST_QA_EXIT:-0}" ;;
+    verify-raw) exit "${ETFH_TEST_VERIFY_EXIT:-0}" ;;
+    sync-raw)
+        printf '%s' "${ETFH_TEST_SYNC_OUTPUT-}"
+        exit "${ETFH_TEST_SYNC_EXIT:-0}"
+        ;;
 esac
 exit 0
 """
@@ -92,9 +97,15 @@ def _sandbox(tmp_path: Path) -> Sandbox:
     bin_dir = tmp_path / "bin"
     (repo / "ops" / "launchd").mkdir(parents=True)
     bin_dir.mkdir()
-    for name in ("run_collect.sh", "collect_guard.sh", "install_launchd.sh"):
+    for name in (
+        "run_collect.sh",
+        "collect_guard.sh",
+        "install_launchd.sh",
+        "sync_from_data_repo.sh",
+    ):
         shutil.copy(OPS_DIR / name, repo / "ops" / name)
-    shutil.copy(PLIST_PATH, repo / "ops" / "launchd" / PLIST_PATH.name)
+    for name in ("com.etfh.collect.plist", "com.etfh.collect-sync.plist"):
+        shutil.copy(OPS_DIR / "launchd" / name, repo / "ops" / "launchd" / name)
     _write_executable(bin_dir / "uv", _UV_SHIM)
     _write_executable(bin_dir / "etfh", _ETFH_SHIM)
     return Sandbox(
@@ -111,10 +122,14 @@ def _run(
     script: Path,
     sandbox: Sandbox,
     *,
+    args: tuple[str, ...] = (),
     path: str | None = None,
     uv_dirs: str | None = "",
     build_exit: int = 0,
     qa_exit: int = 0,
+    verify_exit: int = 0,
+    sync_exit: int = 0,
+    sync_output: str = "",
     extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run ``script`` under ``env -i`` with only the values set below.
@@ -134,12 +149,15 @@ def _run(
         "ETFH_TEST_METRICS_EXIT=0",
         f"ETFH_TEST_BUILD_EXIT={build_exit}",
         f"ETFH_TEST_QA_EXIT={qa_exit}",
+        f"ETFH_TEST_VERIFY_EXIT={verify_exit}",
+        f"ETFH_TEST_SYNC_EXIT={sync_exit}",
+        f"ETFH_TEST_SYNC_OUTPUT={sync_output}",
     ]
     if uv_dirs is not None:
         env_args.append(f"ETFH_UV_DIRS={uv_dirs}")
     for key, value in (extra_env or {}).items():
         env_args.append(f"{key}={value}")
-    command = [str(ENV_BIN), "-i", *env_args, str(BASH), str(script)]
+    command = [str(ENV_BIN), "-i", *env_args, str(BASH), str(script), *args]
     return subprocess.run(
         command,
         capture_output=True,
@@ -177,14 +195,20 @@ def _run_guard(
     sandbox: Sandbox,
     *,
     now: str,
+    args: tuple[str, ...] = (),
     collect_output: str = "",
     metrics_output: str = "",
     qa_exit: int = 0,
+    sync_exit: int = 0,
+    sync_output: str = "",
 ) -> subprocess.CompletedProcess[str]:
     return _run(
         sandbox.repo / "ops" / "collect_guard.sh",
         sandbox,
+        args=args,
         qa_exit=qa_exit,
+        sync_exit=sync_exit,
+        sync_output=sync_output,
         extra_env={
             "ETFH_GUARD_NOW": now,
             "ETFH_TEST_COLLECT_OUTPUT": collect_output,
@@ -233,7 +257,12 @@ def test_plist_documents_placeholders_and_hardcodes_no_paths() -> None:
 
 
 def test_scripts_pass_bash_syntax_check() -> None:
-    for name in ("run_collect.sh", "collect_guard.sh", "install_launchd.sh"):
+    for name in (
+        "run_collect.sh",
+        "collect_guard.sh",
+        "install_launchd.sh",
+        "sync_from_data_repo.sh",
+    ):
         result = subprocess.run(
             [str(BASH), "-n", str(OPS_DIR / name)],
             capture_output=True,
