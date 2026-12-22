@@ -12,6 +12,8 @@ from etfh.parse.evolve import PARSERS, EvolveParser
 from etfh.parse.registry import find_parser
 from etfh.registry import load_sources
 from etfh.schema import ParsedHoldings
+from etfh.secmaster.overrides import Override
+from etfh.secmaster.resolve import SecurityMaster
 from etfh.types import RawFile
 from tests._parse_helpers import make_raw
 
@@ -136,6 +138,111 @@ def test_company_names_are_not_misread_as_derivatives(tmp_path: Path) -> None:
     )
     frame = EvolveParser().parse(_raw(path)).frame
     assert set(frame["asset_class"].to_list()) == {"equity"}
+
+
+def _rows(path: Path, *lines: tuple[str, float, str]) -> tuple[list[dict[str, object]], list[str]]:
+    path.write_text(
+        "TICKER,PORTFOLIO_MWEIGHT,POSITION,SECURITY_NAME,GICS_SECTOR_NAME,COUNTRY\n"
+        + "".join(f'"{ticker}",{weight},1,"{name}",,\n' for ticker, weight, name in lines),
+        encoding="utf-8",
+    )
+    parsed = EvolveParser().parse(_raw(path))
+    ParsedHoldings.validate(parsed.frame)
+    return parsed.frame.to_dicts(), parsed.notes
+
+
+@pytest.mark.parametrize(
+    ("ticker", "terms"),
+    [
+        ("NRTH 3.411 06/12/29", "3.411% 06/12/2029"),
+        ("NRTH 6 7/8 04/15/31", "6.875% 04/15/2031"),
+        ("NRTH 0 3/4 01/18/27", "0.75% 01/18/2027"),
+        ("NRTH 10 12/20/2083", "10% 12/20/2083"),
+        ("NRTH 0 06/02/43", "0% 06/02/2043"),
+        ("NRTH Float 10/31/33", "Float 10/31/2033"),
+        ("NRTH 02/04/27", "02/04/2027"),
+        ("NRTH 4 1/2 PERP", "4.5% PERP"),
+    ],
+)
+def test_bond_terms_are_read_from_the_ticker(tmp_path: Path, ticker: str, terms: str) -> None:
+    rows, notes = _rows(tmp_path / "bond.csv", (ticker, 1.0, "Northgate Bank"))
+    assert rows[0]["security_name"] == f"Northgate Bank {terms}"
+    assert rows[0]["asset_class"] == "fixed_income"
+    assert rows[0]["security_ticker"] == ticker.upper()
+    assert rows[0]["exchange"] is None
+    # A coupon or a maturity is not a market code.
+    assert not any(note.startswith("exchange_codes=") for note in notes)
+
+
+def test_bonds_and_preferreds_never_resolve_to_the_issuers_common_stock(tmp_path: Path) -> None:
+    """A reviewed name override for the bank must not capture its bonds."""
+    rows, notes = _rows(
+        tmp_path / "issuer.csv",
+        ("NRTH CN EQUITY", 0.2, "Northgate Bank"),
+        ("NRTH 3.411 06/12/29", 0.2, "Northgate Bank"),
+        ("NRTH 4 1/2 06/12/33", 0.2, "Northgate Bank"),
+        ("11271Z545 PFD", 0.2, "Northgate Bank"),
+        ("NRTH/PA CN PFD", 0.2, "Northgate Bank"),
+    )
+    assert [row["security_name"] for row in rows] == [
+        "Northgate Bank",
+        "Northgate Bank 3.411% 06/12/2029",
+        "Northgate Bank 4.5% 06/12/2033",
+        "Northgate Bank 11271Z545 PFD",
+        "Northgate Bank",
+    ]
+    assert rows[4]["security_ticker"] == "NRTH/PA CN"
+    assert "exchange_codes=CN" in notes
+    override = Override(
+        match_type="name",
+        match_value="*|NORTHGATE BANK",
+        security_id="TKR:XTSE:NRTH",
+        reviewer="Fictional Reviewer",
+        reviewed_on=date(2026, 10, 1),
+    )
+    frame = EvolveParser().parse(_raw(tmp_path / "issuer.csv")).frame
+    resolved = SecurityMaster([override]).assign(frame)
+    assert resolved["security_id"].to_list() == [None] * 5
+
+
+def test_securitisation_tranches_keep_their_series_and_class(tmp_path: Path) -> None:
+    rows, notes = _rows(
+        tmp_path / "tranche.csv",
+        ("NQCLO 2024-35X A1R", 0.5, "NQ CLO 2024-35 Ltd"),
+        ("NQCLO 2024-35X B", 0.5, "NQ CLO 2024-35 Ltd"),
+    )
+    assert [row["security_name"] for row in rows] == [
+        "NQ CLO 2024-35 Ltd NQCLO 2024-35X A1R",
+        "NQ CLO 2024-35 Ltd NQCLO 2024-35X B",
+    ]
+    assert {row["asset_class"] for row in rows} == {"fixed_income"}
+    assert not any(note.startswith("exchange_codes=") for note in notes)
+
+
+def test_bank_deposits_are_cash_and_a_listed_cash_fund_is_not(tmp_path: Path) -> None:
+    rows, _ = _rows(
+        tmp_path / "deposits.csv",
+        ("NORTHGATE CASH", 0.4, "NORTHGATE DEPOSIT ACCOUNT CAD"),
+        ("KESTREL CASH USD", 0.4, "KESTREL DEPOSIT ACCOUNT USD"),
+        ("QCMF CN EQUITY", 0.2, "Quarry Cash Management Fund"),
+    )
+    assert [(row["asset_class"], row["currency"]) for row in rows] == [
+        ("cash", "CAD"),
+        ("cash", "USD"),
+        ("equity", None),
+    ]
+    assert rows[2]["security_ticker"] == "QCMF CN"
+
+
+def test_futures_are_derivatives_without_a_market_code(tmp_path: Path) -> None:
+    rows, notes = _rows(
+        tmp_path / "futures.csv",
+        ("QXH7 COMDTY", 0.0, "QUARRY-BUND FUTURE  Mar27"),
+        ("VQH7 INDEX", 0.0, "QUARRY STOCK 50     Mar27"),
+        ("XQVI US EQUITY", 1.0, "Xenon Quarry Ventures Inc"),
+    )
+    assert [row["asset_class"] for row in rows] == ["derivative", "derivative", "equity"]
+    assert "exchange_codes=US" in notes
 
 
 def test_scientific_notation_and_sector_country() -> None:

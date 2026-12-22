@@ -14,12 +14,14 @@ from etfh.parse.qpd_pdf import QPD_RULES, QpdPdfParser
 from etfh.registry import load_sources
 from etfh.schema import ParsedHoldings
 from etfh.storage import RawStore
+from etfh.types import ParsedFile
 from tests._qpd_helpers import (
     qpd_fund,
     raw_file_for_pdf,
     write_globalx_complete_lookalike,
     write_globalx_direct_lookalike,
     write_globalx_lookalike,
+    write_globalx_mix_lookalike,
     write_globalx_over_one_lookalike,
 )
 
@@ -28,6 +30,19 @@ def _stated_total(notes: list[str]) -> float:
     return float(
         next(note.split("=", 1)[1] for note in notes if note.startswith("stated_total_fraction="))
     )
+
+
+def _parse(path: Path) -> ParsedFile:
+    parsed = QpdPdfParser().parse(
+        raw_file_for_pdf(path, source_id="globalx_ca_qpd", fund_ticker="GXL", issuer="globalx_ca")
+    )
+    ParsedHoldings.validate(parsed.frame)
+    return parsed
+
+
+def _weights(parsed: ParsedFile) -> dict[str, float]:
+    frame = parsed.frame
+    return dict(zip(frame["security_name"].to_list(), frame["weight"].to_list(), strict=True))
 
 
 def test_globalx_rules_are_registered() -> None:
@@ -137,6 +152,161 @@ def test_globalx_printed_weights_are_never_rescaled(tmp_path: Path) -> None:
     assert weights["Cash"] == pytest.approx(0.15)
     assert float(frame["weight"].sum()) == pytest.approx(1.12)
     assert _stated_total(parsed.notes) == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize(
+    "index_heading", ["Top 25 Securities", "Top Securities", "Top Security", "Top 1 Security"]
+)
+def test_globalx_swap_fund_reads_its_holdings_not_the_index(
+    tmp_path: Path, index_heading: str
+) -> None:
+    """The current swap-fund layout.
+
+    Dollar amounts have a gap after their first digits, the swap row sits on
+    three baselines, and the index constituents below are not holdings.
+    """
+    path = write_globalx_mix_lookalike(
+        tmp_path / "swap.pdf",
+        mix=[
+            ("Canadian Equity Exposure through Index Swaps", "$ 5 ,475,296", "99.74%"),
+            ("Cash - Other", "2 ,460", "0.04%"),
+            ("Other Assets less Liabilities", "1 1,730", "0.22%"),
+        ],
+        total_dollars="$ 5 ,489,486",
+        holdings=[
+            [
+                ("(1)", 300.0, 1.8),
+                ("Fair Value of Index Swaps (notional value US$2,421,352)", 72.0, 0.0),
+                ("55.82%", None, -0.5),
+            ],
+            ("Cash held for Collateral", "43.92%"),
+            ("Cash - Other", "0.04%"),
+        ],
+        index_heading=index_heading,
+        index_rows=[("Northgate Bank", "60.00%"), ("Maplecrest Properties", "40.00%")],
+    )
+    parsed = _parse(path)
+    assert _weights(parsed) == pytest.approx(
+        {
+            "Fair Value of Index Swaps": 0.5582,
+            "Cash held for Collateral": 0.4392,
+            "Cash - Other": 0.0004,
+            "Other Assets less Liabilities": 0.0022,
+        }
+    )
+    assert _stated_total(parsed.notes) == pytest.approx(1.0)
+
+
+def test_globalx_currency_hedge_line_ties_the_list_to_the_total(tmp_path: Path) -> None:
+    path = write_globalx_mix_lookalike(
+        tmp_path / "hedged.pdf",
+        mix=[
+            ("Canadian Equities", "$ 29,457,789", "101.06%"),
+            ("Currency Forward Hedge*", "(308,977)", "-1.06%"),
+            ("Other Assets less Liabilities", "0", "0.00%"),
+        ],
+        holdings=[("Northgate Copper Corp.", "61.06%"), ("Quarrystone Mining Inc.", "40.00%")],
+    )
+    parsed = _parse(path)
+    assert _weights(parsed)["Currency Forward Hedge"] == pytest.approx(-0.0106)
+    classes = dict(
+        zip(
+            parsed.frame["security_name"].to_list(),
+            parsed.frame["asset_class"].to_list(),
+            strict=True,
+        )
+    )
+    assert classes["Currency Forward Hedge"] == "derivative"
+    assert float(parsed.frame["weight"].sum()) == pytest.approx(_stated_total(parsed.notes))
+
+
+def test_globalx_hedge_line_already_listed_is_not_added_twice(tmp_path: Path) -> None:
+    path = write_globalx_mix_lookalike(
+        tmp_path / "listed_hedge.pdf",
+        mix=[
+            ("Canadian Equities", "$ 29,457,789", "101.06%"),
+            ("Currency Forward Hedge*", "(308,977)", "-1.06%"),
+        ],
+        holdings=[("Northgate Copper Corp.", "101.06%"), ("Currency Forward Hedge*", "-1.06%")],
+    )
+    names = _parse(path).frame["security_name"].to_list()
+    assert [name for name in names if name.startswith("Currency")] == ["Currency Forward Hedge*"]
+
+
+def test_globalx_position_above_one_hundred_percent_is_kept(tmp_path: Path) -> None:
+    """A leveraged fund's single position must not vanish from the table.
+
+    The frozen schema stops at 100%, so the weight is capped and the note keeps
+    the printed figure; the stated total is still reported, so validation sees
+    that the capped file no longer ties.
+    """
+    path = write_globalx_mix_lookalike(
+        tmp_path / "leveraged.pdf",
+        mix=[
+            ("Canadian Equities", "$ 32,830,872", "123.62%"),
+            ("Cash and Cash Equivalents", "281,895", "1.06%"),
+            ("Other Assets less Liabilities", "(6,555,164)", "-24.68%"),
+        ],
+        holdings=[
+            "Global X Fictional Banks Covered",
+            ("Call ETF", "123.62%"),
+            ("Cash and Cash Equivalents", "1.06%"),
+        ],
+    )
+    parsed = _parse(path)
+    assert _weights(parsed) == pytest.approx(
+        {
+            "Global X Fictional Banks Covered Call ETF": 1.0,
+            "Cash and Cash Equivalents": 0.0106,
+            "Other Assets less Liabilities": -0.2468,
+        }
+    )
+    assert "weight_capped_percent=123.62" in parsed.notes
+    assert _stated_total(parsed.notes) == pytest.approx(1.0)
+
+
+def test_globalx_wrapped_names_and_position_captions(tmp_path: Path) -> None:
+    """A wrapped first line belongs to the name; captions are not sectors."""
+    path = write_globalx_mix_lookalike(
+        tmp_path / "wrapped.pdf",
+        mix=[("Canadian Equities", "$ 29,148,812", "100.00%")],
+        holdings=[
+            "Long Positions",
+            ("Northgate Bank", "60.00%"),
+            "Global X Fictional Oil and Gas Covered Call",
+            ("ETF", "40.10%"),
+            "Short Positions",
+            ("Northgate Bank, Options", "-0.04%"),
+            "Global X Fictional Oil and Gas Covered Call",
+            ("ETF, Options", "-0.06%"),
+        ],
+        footer="The summaryof investment portfolio maychange due to ongoing transactions.",
+    )
+    parsed = _parse(path)
+    assert parsed.frame["security_name"].to_list() == [
+        "Northgate Bank",
+        "Global X Fictional Oil and Gas Covered Call ETF",
+        "Northgate Bank, Options",
+        "Global X Fictional Oil and Gas Covered Call ETF, Options",
+    ]
+    assert parsed.frame["sector"].unique().to_list() == ["Unknown"]
+    assert float(parsed.frame["weight"].sum()) == pytest.approx(1.0)
+
+
+def test_globalx_weight_slightly_off_the_name_baseline_is_kept(tmp_path: Path) -> None:
+    path = write_globalx_mix_lookalike(
+        tmp_path / "baseline.pdf",
+        mix=[("Canadian Fixed Income Securities", "$ 29,148,812", "100.00%")],
+        heading="Top 25 Holdings",
+        holdings=[
+            ("Ville de Fairhaven", "1.72%"),
+            [("Ville de Cedarline", 72.0, 0.0), ("1.50%", None, 0.8)],
+            ("Ville de Kestrel", "1.41%"),
+        ],
+    )
+    assert _weights(_parse(path)) == pytest.approx(
+        {"Ville de Fairhaven": 0.0172, "Ville de Cedarline": 0.015, "Ville de Kestrel": 0.0141}
+    )
 
 
 def test_globalx_can_parse_claims_only_disclosure_sources(tmp_path: Path) -> None:
