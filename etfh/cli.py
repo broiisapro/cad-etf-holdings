@@ -21,10 +21,11 @@ Commands:
   and ``--format markdown`` prints a publish-safe job-summary report while
   ``--format json`` prints the same numbers for machines (wave-05 review #3,
   interfaces wave 08 §1).
-- ``flows --fund F --from D1 --to D2 --db PATH [--asof D] [--json]`` prints
-  estimated creation/redemption flows (D67) and always the method line. A fund
-  that has holdings but no metrics yet is reported as such (exit 0), never as
-  an unknown fund; unknown funds still exit 2.
+- ``flows --fund F --from D1 --to D2 --db PATH [--asof D] [--json] [--check]``
+  prints estimated creation/redemption flows (D67) and always the method line;
+  ``--check`` adds the point-in-time fund-metrics sanity findings as warnings.
+  A fund that has holdings but no metrics yet is reported as such (exit 0),
+  never as an unknown fund; unknown funds still exit 2.
 - ``owners QUERY --db PATH [--asof D | --from D1 --to D2] [--include-partial]
   [--json]`` resolves a security by id, MIC-qualified/bare ticker or exact
   normalized name and lists the funds holding it point-in-time, or its daily
@@ -96,6 +97,7 @@ from etfh.digest import build_digest, default_week_end, validate_digest
 from etfh.events import large_additions
 from etfh.eventstudy import EventStudyResult, run_event_study, write_outputs
 from etfh.export import export_aggregates
+from etfh.flowcheck import flow_checks as compute_flow_checks
 from etfh.http import PoliteClient
 from etfh.ownership import AmbiguousSecurityError, SecurityNotFoundError, resolve_security
 from etfh.ownership import owners as compute_owners
@@ -460,6 +462,13 @@ def flows(
     json_output: Annotated[
         bool, typer.Option("--json", help="print machine-readable JSON")
     ] = False,
+    check: Annotated[
+        bool,
+        typer.Option(
+            "--check",
+            help="also run fund-metrics sanity checks and print their findings",
+        ),
+    ] = False,
 ) -> None:
     """Estimate daily creation/redemption flows from shares outstanding and NAV.
 
@@ -467,12 +476,16 @@ def flows(
     ``shares_prev`` is the previous as-of date that has a share count, never a
     forward-filled value (D67). Every output carries the method label. A known
     fund with no metrics rows reports ``no fund metrics for <fund> yet`` and
-    exits 0; an unknown fund exits 2.
+    exits 0; an unknown fund exits 2. ``--check`` adds the point-in-time
+    sanity findings for the fund's metrics in the range: AUM vs shares x NAV,
+    share-unit scale, NAV jumps, flow residuals and stale factsheets, all as
+    warnings (never changing the flow rows or the exit code).
     """
     start = _parse_date(from_date, "--from")
     end = _parse_date(to_date, "--to")
     asof_date = _parse_date(asof, "--asof") if asof is not None else end
     connection = _connect(db)
+    findings: pl.DataFrame | None = None
     try:
         try:
             frame = compute_flows(connection, fund, start, end, asof=asof_date)
@@ -483,20 +496,32 @@ def flows(
             if not _has_holdings(connection, fund):
                 typer.echo(f"error: unknown fund {fund!r} in {db}", err=True)
                 raise typer.Exit(code=2) from None
-            _report_no_metrics(fund, start, end, asof_date, json_output)
+            _report_no_metrics(fund, start, end, asof_date, json_output, check=check)
             return
         except duckdb.CatalogException as error:
             # A database built before fund metrics existed has no table at
             # all; the same "no metrics yet" message is the honest answer.
             if "fund_metrics" not in str(error) or not _has_holdings(connection, fund):
                 raise
-            _report_no_metrics(fund, start, end, asof_date, json_output)
+            _report_no_metrics(fund, start, end, asof_date, json_output, check=check)
             return
+        if check:
+            findings = compute_flow_checks(connection, asof_date, fund=fund, start=start, end=end)
     finally:
         connection.close()
     method = _flow_method(frame)
     if json_output:
-        typer.echo(_flows_json(fund, start, end, asof_date, frame, method))
+        typer.echo(
+            _flows_json(
+                fund,
+                start,
+                end,
+                asof_date,
+                frame,
+                method,
+                checks=findings if check else None,
+            )
+        )
         return
     typer.echo(
         f"flows {fund} {start.isoformat()}..{end.isoformat()} "
@@ -514,6 +539,8 @@ def flows(
             f"  {row['as_of_date'].isoformat()} prev={previous_text} gap_days={gap_text} "
             f"shares={shares} nav={nav} flow={flow}"
         )
+    if check:
+        _echo_flow_checks(fund, start, end, findings if findings is not None else pl.DataFrame())
     typer.echo(f"method: {method}")
 
 
@@ -1707,18 +1734,22 @@ def _has_holdings(con: duckdb.DuckDBPyConnection, fund: str) -> bool:
         return False
 
 
-def _report_no_metrics(fund: str, start: date, end: date, asof: date, json_output: bool) -> None:
+def _report_no_metrics(
+    fund: str, start: date, end: date, asof: date, json_output: bool, *, check: bool = False
+) -> None:
     """Explain that a known fund has no metrics yet, keeping JSON valid."""
     if json_output:
-        typer.echo(_no_metrics_json(fund, start, end, asof))
+        typer.echo(_no_metrics_json(fund, start, end, asof, check=check))
         return
     typer.echo(f"no fund metrics for {fund} yet")
+    if check:
+        _echo_flow_checks(fund, start, end, None)
     typer.echo(f"method: {_FLOW_METHOD}")
 
 
-def _no_metrics_json(fund: str, start: date, end: date, asof: date) -> str:
+def _no_metrics_json(fund: str, start: date, end: date, asof: date, *, check: bool = False) -> str:
     """Empty flow payload for a fund without metrics, in the ``--json`` shape."""
-    payload = {
+    payload: dict[str, object] = {
         "fund": fund,
         "start": start.isoformat(),
         "end": end.isoformat(),
@@ -1727,7 +1758,45 @@ def _no_metrics_json(fund: str, start: date, end: date, asof: date) -> str:
         "rows": [],
         "message": f"no fund metrics for {fund} yet",
     }
+    if check:
+        payload["checks"] = []
     return json.dumps(payload, indent=2, ensure_ascii=False)
+
+
+def _echo_flow_checks(fund: str, start: date, end: date, frame: pl.DataFrame | None) -> None:
+    """Print the ``--check`` findings count and each finding as a warning line."""
+    height = 0 if frame is None else frame.height
+    typer.echo(
+        f"flow checks for {fund} {start.isoformat()}..{end.isoformat()}: {height} finding(s)"
+    )
+    if frame is None:
+        return
+    for row in frame.iter_rows(named=True):
+        typer.echo(
+            f"  {row['severity']} {row['check']} {row['as_of_date'].isoformat()}: {row['detail']}"
+        )
+
+
+def _check_payload(frame: pl.DataFrame) -> list[dict[str, object]]:
+    """JSON rows for the ``--check`` findings (no security-level data)."""
+    rows: list[dict[str, object]] = []
+    for row in frame.iter_rows(named=True):
+        previous = row["prev_as_of_date"]
+        rows.append(
+            {
+                "fund": row["fund_ticker"],
+                "as_of_date": row["as_of_date"].isoformat(),
+                "prev_as_of_date": previous.isoformat() if previous is not None else None,
+                "source_id": row["source_id"],
+                "check": row["check"],
+                "severity": row["severity"],
+                "observed": row["observed"],
+                "expected": row["expected"],
+                "tolerance": row["tolerance"],
+                "detail": row["detail"],
+            }
+        )
+    return rows
 
 
 def _flow_method(frame: pl.DataFrame) -> str:
@@ -1746,6 +1815,8 @@ def _flows_json(
     asof: date,
     frame: pl.DataFrame,
     method: str,
+    *,
+    checks: pl.DataFrame | None = None,
 ) -> str:
     rows = []
     for row in frame.iter_rows(named=True):
@@ -1761,7 +1832,7 @@ def _flows_json(
                 "flow_estimate": _decimal_or_none(row["flow_estimate"], 2),
             }
         )
-    payload = {
+    payload: dict[str, object] = {
         "fund": fund,
         "start": start.isoformat(),
         "end": end.isoformat(),
@@ -1769,6 +1840,8 @@ def _flows_json(
         "method": method,
         "rows": rows,
     }
+    if checks is not None:
+        payload["checks"] = _check_payload(checks)
     return json.dumps(payload, indent=2, ensure_ascii=False)
 
 

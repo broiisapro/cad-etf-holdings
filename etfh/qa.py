@@ -70,7 +70,7 @@ import duckdb
 import polars as pl
 from polars.datatypes import DataType, DataTypeClass
 
-from etfh import analytics
+from etfh import analytics, flowcheck
 from etfh.asof import cutoff_utc
 from etfh.types import SourceKind
 from etfh.validate import BALANCING_LINE_NAMES
@@ -220,6 +220,8 @@ class MetricsSummary:
     errors: int = 0
     warnings: int = 0
     infos: int = 0
+    flow_warnings: int = 0
+    flow_checks: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass
@@ -1009,6 +1011,7 @@ def _metrics_summary(
     inconsistent.sort(key=_metrics_file_sort_key)
 
     funds, latest_by_issuer = _metrics_universe(con, metadata, asof=asof)
+    flow_warnings, flow_check_counts = _flow_check_counts(con, asof)
     return MetricsSummary(
         files_included=files_included,
         files_excluded=files_excluded,
@@ -1017,9 +1020,47 @@ def _metrics_summary(
         funds=funds,
         latest_by_issuer=latest_by_issuer,
         errors=counts.get("error", 0),
-        warnings=counts.get("warning", 0),
+        warnings=counts.get("warning", 0) + flow_warnings,
         infos=counts.get("info", 0),
+        flow_warnings=flow_warnings,
+        flow_checks=flow_check_counts,
     )
+
+
+def _flow_check_counts(
+    con: duckdb.DuckDBPyConnection,
+    asof: date | None,
+) -> tuple[int, tuple[tuple[str, int], ...]]:
+    """Count flow-check warnings under the metrics section (warnings only).
+
+    Without ``asof`` (the whole-store report) the checks run as of the latest
+    local ``known_at`` date in ``fund_metrics`` so every stored version is
+    included; with ``asof`` they are point-in-time like every other section.
+    A missing ``fund_metrics`` table reports nothing.
+    """
+    try:
+        effective = asof if asof is not None else _latest_metrics_asof(con)
+        if effective is None:
+            return 0, ()
+        frame = flowcheck.flow_checks(con, effective)
+    except duckdb.Error:
+        return 0, ()
+    if frame.is_empty():
+        return 0, ()
+    counts = frame.group_by("check").len().sort("check")
+    by_check = tuple((str(row["check"]), int(row["len"])) for row in counts.iter_rows(named=True))
+    return frame.height, by_check
+
+
+def _latest_metrics_asof(con: duckdb.DuckDBPyConnection) -> date | None:
+    """Local America/Toronto date of the newest metrics version known at all."""
+    row = con.execute(
+        "SELECT max(CAST(timezone('America/Toronto', known_at) AS DATE)) FROM fund_metrics"
+    ).fetchone()
+    if row is None or row[0] is None:
+        return None
+    value = row[0]
+    return value if isinstance(value, date) else None
 
 
 def _metrics_file_sort_key(
@@ -1076,6 +1117,8 @@ def _render_metrics(metrics: MetricsSummary) -> list[str]:
         f"  findings: {metrics.errors} error(s), {metrics.warnings} warning(s), "
         f"{metrics.infos} info(s)"
     )
+    lines.append(f"  flow checks: {metrics.flow_warnings} warning(s) (warnings only)")
+    lines.extend(f"    {check}: {count}" for check, count in metrics.flow_checks)
     if metrics.excluded_files:
         lines.append("  excluded files:")
         for entry in metrics.excluded_files:
@@ -1182,7 +1225,11 @@ def _markdown_metrics(metrics: MetricsSummary) -> list[str]:
         f"- funds with metrics: {len(metrics.funds)}",
         f"- findings: {metrics.errors} error(s), {metrics.warnings} warning(s), "
         f"{metrics.infos} info(s)",
+        f"- flow checks: {metrics.flow_warnings} warning(s) (warnings only)",
     ]
+    if metrics.flow_checks:
+        breakdown = ", ".join(f"{check} ({count})" for check, count in metrics.flow_checks)
+        lines.append(f"- flow-check counts: {breakdown}")
     if metrics.latest_by_issuer:
         latest = ", ".join(
             f"{issuer} {day.isoformat()}" for issuer, day in metrics.latest_by_issuer
@@ -1322,6 +1369,8 @@ def _metrics_payload(metrics: MetricsSummary) -> dict[str, Any]:
         "errors": metrics.errors,
         "warnings": metrics.warnings,
         "infos": metrics.infos,
+        "flow_warnings": metrics.flow_warnings,
+        "flow_checks": [{"check": check, "count": count} for check, count in metrics.flow_checks],
         "excluded_files": [
             {
                 "source_id": entry.source_id,
