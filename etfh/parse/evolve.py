@@ -16,18 +16,18 @@ to ``normalize_exchange`` unchanged (never guessed here) and listed in the
 ``exchange_codes=`` note so the mapping table can be extended from real
 evidence.
 
-Only ``EQUITY`` lines and exchange-listed preferreds (``PPL/PO CN PFD``) carry a
+Only ``EQUITY`` lines and exchange-listed preferreds (``NRTH/PA CN PFD``) carry a
 market. The bond and savings funds use other shapes, where the second token is
 not a market:
 
-- ``RY 3.411 06/12/29``, ``NWG 4 1/2 PERP`` — a bond. ``SECURITY_NAME`` holds the
+- ``NRTH 3.411 06/12/29``, ``NRTH 4 1/2 PERP`` — a bond. ``SECURITY_NAME`` holds the
   issuer alone, so every bond of one bank would share the bank's name and could
   be taken for its common stock. The coupon and maturity are therefore written
-  into the name the way other issuers print them (``Royal Bank of Canada 3.411%
+  into the name the way other issuers print them (``Northgate Bank 3.411%
   06/12/2029``).
-- ``ACAHB 2024-1 A1`` — a securitisation tranche — and ``11271J545 PFD`` — a
+- ``NQCLO 2024-1 A1`` — a securitisation tranche — and ``11271Z545 PFD`` — a
   preferred share identified by number: the descriptor is appended to the name.
-- ``SCOTIA CASH``, ``CIBC CASH USD`` — a bank deposit, which is cash.
+- ``NORTHGATE CASH``, ``KESTREL CASH USD`` — a bank deposit, which is cash.
 
 Market codes follow D57: a code that names one venue becomes the exchange MIC
 and the bare symbol stays the ticker; a Bloomberg country-composite code
@@ -102,7 +102,7 @@ _BOND_TICKER = re.compile(
     r"\s+(?:(?P<month>\d{1,2})/(?P<day>\d{1,2})/(?P<year>\d{4}|\d{2})|(?P<perp>PERP))$",
     re.IGNORECASE,
 )
-# "<deal> <series> <class>", e.g. "OCP 2024-35X A1R".
+# "<deal> <series> <class>", e.g. "NQCLO 2024-35X A1R".
 _TRANCHE_TICKER = re.compile(r"^\S+\s+(?=\S*\d)\S+\s+[A-Z][A-Z0-9]{0,2}$", re.IGNORECASE)
 _NUMBERED_PREFERRED = re.compile(r"^(?=\S*\d)\S+\s+PFD$", re.IGNORECASE)
 # Bloomberg sector words that end a descriptor and are never a market code.
