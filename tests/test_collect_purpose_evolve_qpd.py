@@ -312,6 +312,35 @@ def test_evolve_fetch_stores_newest_pdf(tmp_path: Path, fake_clock: FakeClock) -
     assert fake_clock.sleeps == [1.0, 1.0]
 
 
+def test_evolve_fetch_uses_the_published_file_stem_parameter(
+    tmp_path: Path, fake_clock: FakeClock
+) -> None:
+    pdf = write_evolve_lookalike(tmp_path / "evolve.pdf").read_bytes()
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/robots.txt":
+            return httpx.Response(404)
+        if request.url.host == "evolveetfs.com":
+            requested.append(request.url.path)
+            return httpx.Response(200, text=EVOLVE_HTML)
+        if request.url.host == "evolve-cdn.tor1.cdn.digitaloceanspaces.com":
+            return httpx.Response(200, content=pdf, headers={"content-type": "application/pdf"})
+        return httpx.Response(404)
+
+    fund = qpd_fund("CYBX.U", issuer="evolve", source_id="evolve_qpd").model_copy(
+        update={"params": {"evolve_file_ticker": "CYBX"}}
+    )
+    collector = EvolveQpdCollector(source=_evolve_source())
+    client = _client(httpx.MockTransport(handler), fake_clock)
+    try:
+        raw_files = collector.fetch(fund, date(2026, 7, 1), client, RawStore(tmp_path / "raw"))
+    finally:
+        client.close()
+    assert len(raw_files) == 1
+    assert requested == ["/product/CYBX/"]
+
+
 def test_evolve_missing_link_is_a_collect_error(tmp_path: Path, fake_clock: FakeClock) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/robots.txt":
