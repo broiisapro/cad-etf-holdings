@@ -623,11 +623,12 @@ def test_collect_workflow_grants_issues_write_only_to_the_collect_job() -> None:
         assert "issues" not in job["permissions"] or job is jobs["collect"]
 
 
-def test_collect_workflow_alert_steps_open_on_failure_and_close_on_success() -> None:
+def test_collect_workflow_alert_steps_open_on_failure_or_timeout_and_close_on_success() -> None:
     steps = _steps(_load_workflow(COLLECT_WORKFLOW), "collect")
     opener, closer = _alert_steps(steps)
 
-    assert opener["if"] == "failure()"
+    # A timeout cancels the job, so failure() alone would stay silent.
+    assert opener["if"] == "failure() || cancelled()"
     assert "ops/alert_issue.sh open collect " in opener["run"]
     assert "Scheduled collection is failing" in opener["run"]
     assert '"$RUN_URL"' in opener["run"]
@@ -678,12 +679,13 @@ def test_pages_workflow_grants_issues_write_only_to_the_build_job() -> None:
         assert "issues" not in job["permissions"] or name == "build"
 
 
-def test_pages_workflow_alert_steps_open_on_failure_and_close_on_success() -> None:
+def test_pages_workflow_alert_steps_open_on_failure_or_timeout_and_close_on_success() -> None:
     document = _load_workflow(PAGES_WORKFLOW)
     steps = _steps(document, "build")
     opener, closer = _alert_steps(steps)
 
-    assert opener["if"] == "failure()"
+    # A timeout cancels the job, so failure() alone would stay silent.
+    assert opener["if"] == "failure() || cancelled()"
     assert "ops/alert_issue.sh open pages " in opener["run"]
     assert "Pages digest build is failing" in opener["run"]
     assert '"$RUN_URL"' in opener["run"]
