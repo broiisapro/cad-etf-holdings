@@ -227,10 +227,10 @@ class TiingoPrices:
             )
 
         stored = store(end)
-        if stored.url != url:
-            # The same bytes were already stored for another range (for example
-            # a listing younger than both). Record this range too, under the
-            # fetch date, or it would be requested again on every run.
+        if stored.url != url or stored.fetched_at.date() <= end < fetched_at.date():
+            # The same bytes were already stored, but for another range or
+            # before this one was over. Record this answer too, under the fetch
+            # date, or it would be requested again on every run.
             stored = store(fetched_at.date())
         if response.status_code == 404:
             _LOGGER.info("tiingo has no price data for %s (HTTP 404)", symbol)

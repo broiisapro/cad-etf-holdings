@@ -339,6 +339,17 @@ class TestStoredResponses:
         prices.daily_closes(["BARE"], wider, END)
         assert len(api.asked) == 2
 
+    def test_an_unchanged_answer_refetched_after_the_range_ended_is_kept(
+        self, tmp_path: Path, fake_clock: FakeClock
+    ) -> None:
+        api = FakeApi(empty=frozenset({"BARE"}))
+        during = datetime(2026, 10, 23, 12, 0, tzinfo=UTC)
+        _tiingo(tmp_path, fake_clock, api.handler, now=during).daily_closes(["BARE"], START, END)
+        later = _tiingo(tmp_path, fake_clock, api.handler)
+        later.daily_closes(["BARE"], START, END)
+        later.daily_closes(["BARE"], START, END)
+        assert len(api.asked) == 2
+
     def test_a_response_does_not_answer_for_days_that_were_not_over(
         self, tmp_path: Path, fake_clock: FakeClock
     ) -> None:
