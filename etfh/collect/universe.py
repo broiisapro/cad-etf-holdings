@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urljoin
 
 import httpx
 
@@ -42,30 +42,45 @@ from etfh.types import AssetClass, SourceKind
 
 __all__ = [
     "BMO_LIST_URL",
+    "BMO_QPD_LISTING_URL",
     "EVOLVE_HOLDINGS_URL",
     "EVOLVE_PRODUCTS_API",
     "EVOLVE_PRODUCTS_HTML",
+    "GLOBALX_PRODUCTS_URL",
     "PURPOSE_FUNDS_API",
+    "VANGUARD_PRODUCT_MARKER",
+    "VANGUARD_SITEMAP_URL",
     "DiscoveryResult",
     "DiscoveredFund",
     "ExcludedFund",
+    "GlobalXProduct",
     "ProposalRow",
     "SourceReport",
+    "VanguardProduct",
+    "discover_qpd_universe",
     "discover_universe",
     "evolve_categories_from_html",
     "exchange_mic",
     "parse_bmo_fund_list",
+    "parse_bmo_qpd_listing",
     "parse_evolve_products",
+    "parse_globalx_products",
     "parse_purpose_funds",
+    "parse_vanguard_product",
     "proposal_csv_rows",
+    "vanguard_product_urls",
     "write_proposal_csv",
 ]
 
 BMO_LIST_URL = "https://bmogam.com/ca-en/products/exchange-traded-funds/find-an-etf/"
+BMO_QPD_LISTING_URL = "https://bmogam.com/ca-en/investing-resources/legal-and-regulatory-documents/"
 EVOLVE_PRODUCTS_API = "https://evolveetfs.com/wp-json/wp/v2/product?per_page=100"
 EVOLVE_PRODUCTS_HTML = "https://evolveetfs.com/products/"
 EVOLVE_HOLDINGS_URL = "https://evolveetfs.com/wp-content/uploads/holdings/{ticker}.csv"
+GLOBALX_PRODUCTS_URL = "https://www.globalx.ca/products"
 PURPOSE_FUNDS_API = "https://www.purposeinvest.com/api/funds"
+VANGUARD_SITEMAP_URL = "https://www.vanguard.ca/en/sitemap.xml"
+VANGUARD_PRODUCT_MARKER = "/product/etf/"
 
 BMO_HOLDINGS_URL = (
     "https://df.bmogam.com/assets/static/reports/etf-funds-holdings/"
@@ -133,16 +148,19 @@ class ExcludedFund:
 
 @dataclass(frozen=True)
 class ProposalRow:
-    """One proposal CSV row with its daily file resolution result."""
+    """One proposal CSV row with its listing/file resolution result."""
 
     fund: DiscoveredFund
     source_ids: tuple[str, ...]
     file_url: str
     resolved: bool
     detail: str
+    reason_override: str | None = None
 
     @property
     def reason(self) -> str:
+        if self.reason_override is not None:
+            return self.reason_override
         return "file URL resolved: yes" if self.resolved else "file URL resolved: no"
 
 
@@ -752,7 +770,195 @@ def parse_purpose_funds(
 
 
 # ---------------------------------------------------------------------------
-# Live discovery
+# Vanguard product listing and Global X/BMO quarterly-disclosure listings
+
+_META_NAME_CONTENT = re.compile(
+    r"<meta\b[^>]*\bname=[\"']([^\"']+)[\"'][^>]*\bcontent=[\"']([^\"']*)[\"']",
+    re.IGNORECASE,
+)
+_META_CONTENT_NAME = re.compile(
+    r"<meta\b[^>]*\bcontent=[\"']([^\"']*)[\"'][^>]*\bname=[\"']([^\"']+)[\"']",
+    re.IGNORECASE,
+)
+_H1_TICKER = re.compile(r"<h1\b[^>]*>\(([^)]+)\)\s*([^<]+)</h1>", re.IGNORECASE)
+_VANGUARD_QPD = re.compile(
+    r"https://fund-docs\.vanguard\.com/qpd-([A-Za-z0-9.\-]+)-en\.pdf", re.IGNORECASE
+)
+_GLOBALX_FUNDS = re.compile(r"const\s+funds\s*=\s*(\[.*?\])\s*;", re.DOTALL)
+_BMO_QPD_PDF = re.compile(r"(?:^|/)bmo([A-Za-z0-9.]+)_qpd-Eng\.pdf(?:$|\?)", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class VanguardProduct:
+    """One ETF product page on vanguard.ca."""
+
+    ticker: str
+    name: str
+    asset_class: AssetClass
+    disclosure_url: str | None
+
+
+@dataclass(frozen=True)
+class GlobalXProduct:
+    """One ETF product from the Global X Canada product listing."""
+
+    ticker: str
+    name: str
+    asset_class: AssetClass
+    slug: str
+    url: str
+
+
+def _meta_tags(page: str) -> dict[str, str]:
+    tags: dict[str, str] = {}
+    for match in _META_NAME_CONTENT.finditer(page):
+        name = match.group(1).strip().casefold()
+        tags.setdefault(name, html_module.unescape(match.group(2)).strip())
+    for match in _META_CONTENT_NAME.finditer(page):
+        name = match.group(2).strip().casefold()
+        tags.setdefault(name, html_module.unescape(match.group(1)).strip())
+    return tags
+
+
+def vanguard_product_urls(sitemap: str) -> list[str]:
+    """Return the ETF product-page URLs listed in the issuer's sitemap."""
+    urls = re.findall(r"<loc>\s*([^<]+?)\s*</loc>", sitemap)
+    selected = [url.strip() for url in urls if VANGUARD_PRODUCT_MARKER in url]
+    return sorted(dict.fromkeys(selected))
+
+
+def parse_vanguard_product(page: str, url: str = "") -> VanguardProduct | None:
+    """Parse one Vanguard ETF product page into its ticker, name and class."""
+    tags = _meta_tags(page)
+    ticker = tags.get("ticker", "").strip().upper()
+    name = ""
+    heading = _H1_TICKER.search(page)
+    if heading:
+        ticker = ticker or heading.group(1).strip().upper()
+        name = _clean_text(heading.group(2))
+    if not name:
+        name = _clean_text(tags.get("og:title") or tags.get("twitter:title") or "")
+    if not ticker or not name:
+        return None
+    asset_class = _asset_class_from_label(tags.get("asset-class")) or _asset_class_from_name(name)
+    disclosure = _VANGUARD_QPD.search(page)
+    disclosure_url = disclosure.group(0) if disclosure else None
+    if (
+        disclosure_url is not None
+        and f"qpd-{ticker}-en".casefold() not in disclosure_url.casefold()
+    ):
+        disclosure_url = None
+    return VanguardProduct(
+        ticker=ticker,
+        name=name,
+        asset_class=asset_class,
+        disclosure_url=disclosure_url,
+    )
+
+
+def _globalx_asset_class(item: dict[str, Any]) -> AssetClass:
+    main = [str(value).strip().casefold() for value in (item.get("main_classes") or [])]
+    asset = [str(value).strip().casefold() for value in (item.get("asset") or [])]
+    name = str(item.get("name") or "").casefold()
+    labels = " ".join(main + asset)
+    if "bitcoin" in labels or "cryptocurrenc" in labels or "ether" in labels:
+        return AssetClass.other
+    if "multi-asset" in main:
+        return AssetClass.balanced
+    if "fixed income" in main:
+        return AssetClass.fixed_income
+    if "equity" in main:
+        return AssetClass.equity
+    if "currency" in labels:
+        return AssetClass.other
+    if any(
+        phrase in name
+        for phrase in (
+            "miners",
+            "producer equity",
+            "uranium covered call",
+        )
+    ):
+        return AssetClass.equity
+    if any(
+        phrase in name
+        for phrase in (
+            "gold etf",
+            "silver etf",
+            "silver covered call",
+            "crude oil",
+            "natural gas",
+            "gold yield",
+        )
+    ):
+        return AssetClass.commodity
+    mapped = _asset_class_from_label(labels)
+    if mapped is not None:
+        return mapped
+    return _asset_class_from_name(name)
+
+
+def parse_globalx_products(page: str) -> list[GlobalXProduct]:
+    """Parse the embedded fund array on ``globalx.ca/products``."""
+    match = _GLOBALX_FUNDS.search(page)
+    if not match:
+        return []
+    try:
+        payload = json.loads(match.group(1))
+    except ValueError:
+        return []
+    if not isinstance(payload, list):
+        return []
+    products: list[GlobalXProduct] = []
+    seen: set[str] = set()
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        ticker = str(item.get("ticker") or "").strip().upper()
+        name = _clean_text(str(item.get("name") or ""))
+        if not ticker or not name or ticker in seen:
+            continue
+        seen.add(ticker)
+        url = str(item.get("url") or "").strip()
+        slug = url.rstrip("/").rsplit("/", 1)[-1].strip().lower() if url else ""
+        if not slug:
+            slug = ticker.lower().replace(".", "-")
+        if not url:
+            url = f"https://www.globalx.ca/product/{slug}"
+        products.append(
+            GlobalXProduct(
+                ticker=ticker,
+                name=name,
+                asset_class=_globalx_asset_class(item),
+                slug=slug,
+                url=url,
+            )
+        )
+    return products
+
+
+def parse_bmo_qpd_listing(page: str) -> list[tuple[str, str, str]]:
+    """Return ``(ticker, name, pdf_url)`` from the BMO document listing.
+
+    BMO names each English quarterly disclosure file ``bmo<TICKER>_qpd-Eng.pdf``;
+    the ticker is read from that exact file name and the anchor text is used as
+    the fund name when present.
+    """
+    entries: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
+    for match in _ANCHOR.finditer(page):
+        href = html_module.unescape(match.group(1)).strip()
+        pdf = _BMO_QPD_PDF.search(href)
+        if not pdf:
+            continue
+        ticker = pdf.group(1).strip().upper()
+        if not ticker or ticker in seen:
+            continue
+        seen.add(ticker)
+        text = _clean_text(match.group(2))
+        name = text if text and text.upper() != ticker else f"BMO {ticker} ETF"
+        entries.append((ticker, name, urljoin("https://bmogam.com/", href)))
+    return entries
 
 
 def _source_ids_for_issuer(issuer: str, sources: dict[str, Source]) -> tuple[str, ...]:
@@ -1010,6 +1216,248 @@ def discover_universe(
                 proposed=len(source_rows),
                 resolved=resolved_count,
                 unresolved=len(source_rows) - resolved_count,
+                excluded=len(source_excluded),
+            )
+        )
+    rows.sort(key=lambda row: (row.fund.issuer, row.fund.ticker))
+    excluded.sort(key=lambda item: (item.issuer, item.ticker))
+    return DiscoveryResult(
+        rows=rows,
+        excluded=excluded,
+        source_reports=reports,
+        existing_skipped=existing_skipped,
+    )
+
+
+def _fetch_vanguard_qpd(
+    client: PoliteClient, source: Source, source_ids: tuple[str, ...]
+) -> tuple[list[tuple[DiscoveredFund, str]], list[ExcludedFund]]:
+    response = _get(client, source, VANGUARD_SITEMAP_URL)
+    product_urls = vanguard_product_urls(response.text)
+    if not product_urls:
+        raise _ProbeError(f"no ETF product pages found in {VANGUARD_SITEMAP_URL}")
+    funds: list[tuple[DiscoveredFund, str]] = []
+    excluded: list[ExcludedFund] = []
+    for product_url in product_urls:
+        page = _get(client, source, product_url)
+        product = parse_vanguard_product(page.text, product_url)
+        if product is None:
+            excluded.append(
+                ExcludedFund(
+                    ticker=product_url.rstrip("/").rsplit("/", 1)[-1],
+                    issuer=source.issuer,
+                    name=product_url,
+                    reason="product page names no ETF ticker",
+                )
+            )
+            continue
+        fund = DiscoveredFund(
+            ticker=product.ticker,
+            issuer=source.issuer,
+            name=product.name,
+            asset_class=product.asset_class,
+            exchange="XTSE",
+            params={},
+            source_id=source.id,
+        )
+        funds.append((fund, product.disclosure_url or product_url))
+    return funds, excluded
+
+
+def _fetch_globalx_qpd(
+    client: PoliteClient, source: Source, source_ids: tuple[str, ...]
+) -> tuple[list[tuple[DiscoveredFund, str]], list[ExcludedFund]]:
+    response = _get(client, source, GLOBALX_PRODUCTS_URL)
+    products = parse_globalx_products(response.text)
+    if not products:
+        raise _ProbeError(f"no ETF products parsed from {GLOBALX_PRODUCTS_URL}")
+    funds = [
+        (
+            DiscoveredFund(
+                ticker=product.ticker,
+                issuer=source.issuer,
+                name=product.name,
+                asset_class=product.asset_class,
+                exchange="XTSE",
+                params={},
+                source_id=source.id,
+            ),
+            product.url,
+        )
+        for product in products
+    ]
+    return funds, []
+
+
+def _fetch_bmo_qpd(
+    client: PoliteClient, source: Source, source_ids: tuple[str, ...]
+) -> tuple[list[tuple[DiscoveredFund, str]], list[ExcludedFund]]:
+    response = _get(client, source, BMO_QPD_LISTING_URL)
+    entries = parse_bmo_qpd_listing(response.text)
+    if not entries:
+        raise _ProbeError(f"no English quarterly disclosures parsed from {BMO_QPD_LISTING_URL}")
+    funds = [
+        (
+            DiscoveredFund(
+                ticker=ticker,
+                issuer=source.issuer,
+                name=name,
+                asset_class=_asset_class_from_name(name),
+                exchange="XTSE",
+                params={},
+                source_id=source.id,
+            ),
+            pdf_url,
+        )
+        for ticker, name, pdf_url in entries
+    ]
+    return funds, []
+
+
+def _fetch_purpose_qpd(
+    client: PoliteClient, source: Source, source_ids: tuple[str, ...]
+) -> tuple[list[tuple[DiscoveredFund, str]], list[ExcludedFund]]:
+    response = _get(client, source, PURPOSE_FUNDS_API)
+    try:
+        payload: object = json.loads(response.text)
+    except ValueError as exc:
+        raise _ProbeError(f"invalid JSON from {PURPOSE_FUNDS_API}: {exc}") from exc
+    parsed, excluded = parse_purpose_funds(payload, source_id=source.id)
+    funds = [
+        (
+            fund,
+            PURPOSE_FUND_URL.format(slug=quote(fund.params.get("purpose_slug", ""), safe="-")),
+        )
+        for fund in parsed
+    ]
+    return funds, excluded
+
+
+def _fetch_evolve_qpd(
+    client: PoliteClient, source: Source, source_ids: tuple[str, ...]
+) -> tuple[list[tuple[DiscoveredFund, str]], list[ExcludedFund]]:
+    parsed, excluded = _fetch_evolve(client, source, source_ids)
+    funds: list[tuple[DiscoveredFund, str]] = []
+    for fund in parsed:
+        stem = fund.params.get("evolve_file_ticker", fund.ticker)
+        funds.append((fund, f"https://evolveetfs.com/product/{stem.upper()}/"))
+    return funds, excluded
+
+
+_QPD_DISCOVERY = {
+    "bmo_qpd": _fetch_bmo_qpd,
+    "evolve_qpd": _fetch_evolve_qpd,
+    "globalx_ca_qpd": _fetch_globalx_qpd,
+    "purpose_qpd": _fetch_purpose_qpd,
+    "vanguard_ca_qpd": _fetch_vanguard_qpd,
+}
+
+
+def discover_qpd_universe(
+    client: PoliteClient,
+    sources: dict[str, Source],
+    existing_funds: list[Fund] | tuple[Fund, ...],
+    *,
+    only_sources: set[str] | None = None,
+) -> DiscoveryResult:
+    """Read every approved quarterly-disclosure listing and propose missing ETFs.
+
+    Only collectable ``quarterly_disclosure`` sources with a known listing
+    parser are contacted, through ``PoliteClient`` so the terms gate, robots
+    rules and each issuer's recorded interval apply to every request.
+    """
+    existing = {fund.ticker.upper() for fund in existing_funds}
+    seen: set[str] = set()
+    rows: list[ProposalRow] = []
+    excluded: list[ExcludedFund] = []
+    reports: list[SourceReport] = []
+    existing_skipped = 0
+    disclosure_sources = sorted(
+        (
+            source
+            for source in sources.values()
+            if source.kind is SourceKind.quarterly_disclosure
+            and is_collectable(source)
+            and source.issuer != "synthetic"
+        ),
+        key=lambda source: source.id,
+    )
+    for source in disclosure_sources:
+        if only_sources is not None and source.id not in only_sources:
+            continue
+        fetch = _QPD_DISCOVERY.get(source.id)
+        if fetch is None:
+            reports.append(
+                SourceReport(
+                    source_id=source.id,
+                    issuer=source.issuer,
+                    status="error",
+                    message="no quarterly-disclosure listing parser is known for this source",
+                )
+            )
+            continue
+        source_ids = _source_ids_for_issuer(source.issuer, sources)
+        try:
+            listed, source_excluded = fetch(client, source, source_ids)
+        except _BlockedProbe as exc:
+            reports.append(
+                SourceReport(
+                    source_id=source.id,
+                    issuer=source.issuer,
+                    status="blocked",
+                    message=str(exc),
+                )
+            )
+            continue
+        except _ProbeError as exc:
+            reports.append(
+                SourceReport(
+                    source_id=source.id,
+                    issuer=source.issuer,
+                    status="error",
+                    message=str(exc),
+                )
+            )
+            continue
+        source_excluded = [
+            ExcludedFund(
+                ticker=item.ticker,
+                issuer=source.issuer,
+                name=item.name,
+                reason=item.reason,
+            )
+            for item in source_excluded
+            if item.ticker.upper() not in existing
+        ]
+        excluded.extend(source_excluded)
+        source_rows: list[ProposalRow] = []
+        for fund, file_url in listed:
+            ticker = fund.ticker.upper()
+            if ticker in existing:
+                existing_skipped += 1
+                continue
+            if ticker in seen:
+                continue
+            seen.add(ticker)
+            source_rows.append(
+                ProposalRow(
+                    fund=fund,
+                    source_ids=source_ids,
+                    file_url=file_url,
+                    resolved=True,
+                    detail=f"listed by {source.id}",
+                    reason_override="listed in issuer disclosure listing: yes",
+                )
+            )
+        rows.extend(source_rows)
+        reports.append(
+            SourceReport(
+                source_id=source.id,
+                issuer=source.issuer,
+                status="ok",
+                proposed=len(source_rows),
+                resolved=len(source_rows),
+                unresolved=0,
                 excluded=len(source_excluded),
             )
         )

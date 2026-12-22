@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
-"""Propose ETFs published by approved daily sources but absent from funds.csv.
+"""Propose ETFs published by approved sources but absent from funds.csv.
 
 For each approved daily source in ``config/sources.yaml`` the script reads the
 issuer's own public fund list through :class:`etfh.http.PoliteClient` (terms
 gate, robots rules and per-host rate limits apply), keeps ETFs that
 ``config/funds.csv`` does not track yet, and checks whether each candidate's
-daily file URL resolves. It writes a proposal CSV with columns::
+daily file URL resolves. With ``--qpd`` it instead reads each approved
+quarterly-disclosure source's issuer listing (product pages, document listing
+or fund index) and proposes every ETF it names. It writes a proposal CSV with
+columns::
 
     ticker,issuer,name,asset_class,source_ids,exchange,params,reason
 
-``reason`` is ``file URL resolved: yes`` or ``file URL resolved: no``. Mutual
-fund series and delisted/inactive funds are left out and listed in the run
-summary. The script never writes ``config/funds.csv``; adding funds is a
-separate reviewed change.
+For daily discovery ``reason`` is ``file URL resolved: yes`` or
+``file URL resolved: no``; for QPD discovery it is ``listed in issuer
+disclosure listing: yes``. Mutual-fund series and delisted/inactive funds are
+left out and listed in the run summary. The script never writes
+``config/funds.csv``; adding funds is a separate reviewed change.
 """
 
 from __future__ import annotations
@@ -25,6 +29,7 @@ from zoneinfo import ZoneInfo
 
 from etfh.collect.universe import (
     DiscoveryResult,
+    discover_qpd_universe,
     discover_universe,
     write_proposal_csv,
 )
@@ -77,8 +82,8 @@ def _print_report(result: DiscoveryResult, out: Path) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Read each approved daily source's public fund list through "
-            "PoliteClient and write a proposal CSV of ETFs not yet in funds.csv."
+            "Read each approved source's public fund list through PoliteClient "
+            "and write a proposal CSV of ETFs not yet in funds.csv."
         )
     )
     parser.add_argument(
@@ -107,7 +112,12 @@ def main(argv: list[str] | None = None) -> int:
         action="append",
         dest="sources",
         default=None,
-        help="limit discovery to this approved daily source id (repeatable)",
+        help="limit discovery to this approved source id (repeatable)",
+    )
+    parser.add_argument(
+        "--qpd",
+        action="store_true",
+        help="discover quarterly-disclosure listings instead of daily holdings sources",
     )
     args = parser.parse_args(argv)
     sources = load_sources(args.config / "sources.yaml")
@@ -118,13 +128,21 @@ def main(argv: list[str] | None = None) -> int:
         if unknown:
             parser.error(f"unknown source id(s): {', '.join(unknown)}")
     with PoliteClient() as client:
-        result = discover_universe(
-            client,
-            sources,
-            funds,
-            today=args.date,
-            only_sources=only_sources,
-        )
+        if args.qpd:
+            result = discover_qpd_universe(
+                client,
+                sources,
+                funds,
+                only_sources=only_sources,
+            )
+        else:
+            result = discover_universe(
+                client,
+                sources,
+                funds,
+                today=args.date,
+                only_sources=only_sources,
+            )
     write_proposal_csv(args.out, result.rows)
     _print_report(result, args.out)
     if not any(report.status == "ok" for report in result.source_reports):
