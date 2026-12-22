@@ -57,7 +57,8 @@ that response instead of requesting the page again (141 to 94 requests for the
   failed or cancelled collection, `pages` on a failed or cancelled site build.
   A green run closes it.
 - `ops/check_staleness.sh` fails a weekday collection when the newest date in
-  the data repository is more than 4 calendar days old.
+  the data repository is more than 4 calendar days old. It runs before the
+  collection step (see the limitation below).
 - Within a run, a source whose first 3 funds end in 403 or a given-up 429, with
   none answering, is skipped (`skipped: source … refused 3 funds in a row`).
   Every run ends with a `summary:` line per source.
@@ -69,8 +70,8 @@ that response instead of requesting the page again (141 to 94 requests for the
 
 The case this exists for: **Purpose Investments has blocked automated requests
 since 2026-10-29, so its 12 daily funds end at 2026-10-28** (D104). Its errors
-were per fund, so runs stayed green and nobody was told. The block is not worked
-around.
+were per fund, so runs stayed green and no alert was raised. The block is not
+worked around.
 
 ### The Mac as a consumer
 
@@ -197,6 +198,10 @@ The wider universe exposed layouts the parsers misread:
 
 Operations:
 
+- **The staleness check can lock collection out.** A failed check skips the
+  collection step, so after any gap of more than 4 calendar days every later run
+  fails without collecting, until the data repository is updated by other means
+  or the workflow is fixed.
 - **Purpose data ends at 2026-10-28**, as above. Only the issuer can restore it.
 - **Alerts need the `ops-alert` label**, which did not exist on 2026-12-22.
   Without it, opening an alert fails.

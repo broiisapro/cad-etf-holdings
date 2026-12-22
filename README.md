@@ -95,9 +95,10 @@ uv run etfh event-study --db /tmp/etfh/etfh.duckdb --raw tests/fixtures/raw_synt
 
 ## Running on real data
 
-Copy `.env.example` to `.env` and set `ETFH_USER_AGENT` to a contact-bearing identifier.
+Copy `.env.example` to `.env`, set `ETFH_USER_AGENT` to a contact-bearing identifier, and export it: the CLI does not read `.env` itself (the `ops/` scripts do).
 
 ```bash
+set -a; . ./.env; set +a
 uv run etfh collect --date today --raw ./raw       # daily files, then the quarterly disclosures that are due
 uv run etfh collect-aum --date today --raw ./raw   # NAV, shares outstanding and AUM
 uv run etfh verify-raw --raw ./raw
@@ -126,7 +127,7 @@ uv run etfh review approve --db ./build/etfh.duckdb --confidence exact \
 
 `.github/workflows/collect.yml` runs on weekdays. It collects daily files into a private data repository and pushes them, spends the remaining time on due quarterly disclosures, pushes again, then builds, runs QA and uploads derived aggregates. A quarterly source is due when the newest published quarter is missing and it has not answered a check in seven days, so a large universe fills in over many runs.
 
-- **Alerts.** A failed or timed-out collection, or a failed Pages build, opens or updates one `ops-alert` issue, closed on recovery. A daily source more than five business days old gets its own `source-<id>` alert while the run stays green. A source that refuses three funds in a row is not asked again in that run. The `ops-alert` label must exist in the repository.
+- **Alerts.** A failed or timed-out collection, or a failed Pages build, opens or updates one `ops-alert` issue, closed on recovery. A daily source more than five business days old gets its own `source-<id>` alert while the run stays green. A source that refuses three funds in a row is not asked again in that run. The `ops-alert` label must exist in the repository. The run also fails, before collecting, when the newest stored date is more than four days old; after a gap that long it does not recover by itself.
 - **Local collection.** `ops/install_launchd.sh` installs a macOS job that runs `ops/run_collect.sh` at most once a day.
 - **Consumer mode.** `ops/install_launchd.sh --mode sync DATA_CHECKOUT` replaces that job with one that pulls the data repository, verifies and copies new files into `./raw`, rebuilds and runs QA, without contacting any issuer. Reload the LaunchAgent with the printed `launchctl` commands.
 

@@ -286,7 +286,8 @@ All take an `asof` date and use the as-of query in §5:
   days old.
 - **Alerting.** `ops/alert_issue.sh` keeps one `ops-alert` issue per key (`collect`, `pages`,
   `source-<id>`); `ops/check_staleness.sh` fails a weekday run when the data repository has
-  nothing newer than 4 calendar days. A stale source alone does not fail the run.
+  nothing newer than 4 calendar days. It runs before collection, so after such a gap the
+  run cannot recover on its own (a known gap). A stale source alone does not fail the run.
 - **Consumer mode.** `ops/sync_from_data_repo.sh` pulls the data repository, verifies, copies
   new pairs without overwriting, builds and runs QA, so the Mac need not collect.
 - **Local schedule.** `ops/install_launchd.sh` installs a `launchd` job behind
