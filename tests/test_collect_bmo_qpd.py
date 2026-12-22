@@ -256,3 +256,45 @@ def test_pdf_request_is_conditional(tmp_path: Path, fake_clock: FakeClock) -> No
     assert len(first) == 1
     assert second == []
     assert seen["if-none-match"] == '"zsp-q2"'
+
+
+def test_fetch_historical_reports_no_archive_without_a_request(
+    tmp_path: Path, fake_clock: FakeClock
+) -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(200, text="User-agent: *\nAllow: /")
+
+    collector = BmoQpdCollector(source=_source())
+    client = _client(httpx.MockTransport(handler), fake_clock)
+    try:
+        with pytest.raises(CollectError, match="not published: BMO"):
+            collector.fetch_historical(
+                qpd_fund(TICKER), date(2025, 9, 30), client, RawStore(tmp_path / "raw")
+            )
+    finally:
+        client.close()
+    assert calls == []
+
+
+def test_fetch_historical_respects_the_terms_gate(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(200, text="User-agent: *\nAllow: /")
+
+    collector = BmoQpdCollector(
+        source=qpd_source("bmo_qpd", issuer="bmo", decision=Decision.not_allowed)
+    )
+    client = _client(httpx.MockTransport(handler))
+    try:
+        with pytest.raises(TermsNotAllowedError, match="skipped: terms"):
+            collector.fetch_historical(
+                qpd_fund(TICKER), date(2025, 9, 30), client, RawStore(tmp_path / "raw")
+            )
+    finally:
+        client.close()
+    assert calls == []

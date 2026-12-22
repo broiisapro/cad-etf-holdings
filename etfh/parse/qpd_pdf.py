@@ -664,10 +664,13 @@ def _entries_from_segments(
     """
     rows: list[_Row] = []
     name_parts: list[str] = []
-    for raw_segment in segments:
-        segment = _clean(_segment_text(raw_segment))
-        if not segment or segment in _NULL_SEGMENTS or _ignored_segment(segment, rules):
-            continue
+    cleaned = [_clean(_segment_text(raw_segment)) for raw_segment in segments]
+    cleaned = [
+        segment
+        for segment in cleaned
+        if segment and segment not in _NULL_SEGMENTS and not _ignored_segment(segment, rules)
+    ]
+    for index, segment in enumerate(cleaned):
         if name_parts:
             standalone = _weight_value(segment)
             if standalone is not None:
@@ -681,8 +684,9 @@ def _entries_from_segments(
                 )
                 name_parts = []
                 continue
+        has_later_weight = any(_weight_value(later) is not None for later in cleaned[index + 1 :])
         name, trailing = _split_trailing_weight(segment)
-        if trailing is not None:
+        if trailing is not None and not has_later_weight:
             if name:
                 name_parts.append(name)
             rows.append(

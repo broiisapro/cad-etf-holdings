@@ -178,5 +178,27 @@ class BmoQpdCollector:
         )
         return [raw]
 
+    def fetch_historical(
+        self,
+        fund: Fund,
+        quarter_end: date,
+        client: PoliteClient,
+        store: RawStore,
+    ) -> list[RawFile]:
+        """Report that BMO links only its current quarterly disclosure.
+
+        The listing names one undated file per fund (``bmo<TICKER>_qpd-Eng.pdf``);
+        there is no dated archive to match an older quarter, so no request is
+        made and the quarter is reported missing.
+        """
+        source = self._resolve_source(fund)
+        require_collectable(source)
+        raise CollectError(
+            self.source_id,
+            fund,
+            "not published: BMO links only its current quarterly portfolio disclosure "
+            f"(bmo{fund.ticker.strip().upper()}_qpd-Eng.pdf); its listing lists no older quarters",
+        )
+
 
 COLLECTORS: list[BmoQpdCollector] = [BmoQpdCollector()]

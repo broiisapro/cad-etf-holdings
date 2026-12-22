@@ -73,9 +73,10 @@ def test_real_universe_size_issuers_and_unique_tickers() -> None:
     _, funds = _load()
     real = _real(funds)
     # 52 originally tracked real funds (Epic 1) + 41 Evolve ETFs discovered
-    # from the issuer's product list on 2026-12-21, all with resolved daily
-    # files = 93 real funds.
-    assert len(real) == 93
+    # from the issuer's product list on 2026-12-21 + 32 Vanguard and 173
+    # Global X ETFs discovered from the issuers' own disclosure listings on
+    # 2026-12-21 = 298 real funds.
+    assert len(real) == 298
     assert len({fund.issuer for fund in real}) >= 3
     assert len({fund.ticker for fund in funds}) == len(funds)
 
@@ -94,10 +95,10 @@ def test_daily_source_coverage() -> None:
             sources[source_id].kind is SourceKind.daily_holdings for source_id in fund.source_ids
         )
     ]
-    # 75 of the 93 real funds carry a daily holdings source: 16 BMO + 12
+    # 75 of the 298 real funds carry a daily holdings source: 16 BMO + 12
     # Purpose + 47 Evolve (the 6 original Evolve funds plus 41 added by the
-    # universe discovery pass); the 10 Vanguard and 8 Global X funds have only
-    # the approved quarterly-disclosure source.
+    # universe discovery pass); the 42 Vanguard and 181 Global X funds have
+    # only the approved quarterly-disclosure source.
     assert len(daily) == 75
 
 

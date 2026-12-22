@@ -7,6 +7,8 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 
 import pytest
+from reportlab.lib.pagesizes import letter
+from reportlab.pdfgen import canvas
 
 from etfh.collect.purpose_evolve_qpd import EvolveQpdCollector, PurposeQpdCollector
 from etfh.collect.registry import CollectError
@@ -192,6 +194,47 @@ def test_evolve_lookalike_parses(tmp_path: Path) -> None:
     assert "Information Technology" not in names
     assert _stated_total(parsed.notes) == pytest.approx(0.468)
     assert round(float(parsed.frame["weight"].sum()), 4) == 0.468
+
+
+def test_evolve_numeric_name_suffix_is_not_read_as_a_weight(tmp_path: Path) -> None:
+    """An issuer name ending in a number keeps that number in the name."""
+    path = tmp_path / "evolve_numeric.pdf"
+    pdf = canvas.Canvas(str(path), pagesize=letter, invariant=1)
+    pdf.setTitle("Quarterly Portfolio Disclosure")
+    pdf.setAuthor("etfh test fixtures")
+    pdf.setFont("Helvetica-Bold", 12)
+    pdf.drawString(44.0, 720.0, "Evolve Fictional Bond Fund")
+    pdf.setFont("Helvetica", 10)
+    pdf.drawString(44.0, 704.0, "As at September 30, 2026")
+    pdf.setFont("Helvetica-Bold", 9)
+    pdf.drawString(44.0, 688.0, "Top 25 Positions % of Net Asset")
+    pdf.drawString(44.0, 676.0, "Value")
+    pdf.drawString(360.0, 688.0, "Sector Mix % of Net Asset")
+    pdf.drawString(360.0, 676.0, "Value")
+    pdf.setFont("Helvetica", 9)
+    holdings = [
+        ("Fictional Trust No 1", "25.10%"),
+        ("Series 2 Bond", "12.30%"),
+        ("Fictional 3 ETF", "5.40%"),
+    ]
+    y = 660.0
+    for name, weight in holdings:
+        pdf.drawString(44.0, y, name)
+        pdf.drawRightString(336.0, y, weight)
+        y -= 14
+    pdf.drawString(44.0, y, "Total 42.80%")
+    pdf.drawString(360.0, 660.0, "Fixed Income 100.00%")
+    pdf.save()
+
+    parsed = QpdPdfParser().parse(
+        raw_file_for_pdf(path, source_id="evolve_qpd", fund_ticker="FIXF", issuer="evolve")
+    )
+    ParsedHoldings.validate(parsed.frame)
+    names = parsed.frame["security_name"].to_list()
+    assert names == ["Fictional Trust No 1", "Series 2 Bond", "Fictional 3 ETF"]
+    assert parsed.frame["weight"].to_list() == pytest.approx([0.251, 0.123, 0.054])
+    assert _stated_total(parsed.notes) == pytest.approx(0.428)
+    assert round(float(parsed.frame["weight"].sum()), 4) == 0.428
 
 
 @pytest.mark.network

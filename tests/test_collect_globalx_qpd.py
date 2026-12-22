@@ -326,3 +326,9 @@ def test_fetch_historical_respects_the_terms_gate(tmp_path: Path) -> None:
     finally:
         client.close()
     assert calls == []
+
+
+def test_dotted_tickers_use_the_published_product_slug() -> None:
+    collector = GlobalXQpdCollector(source=_source())
+    assert collector.product_url("hxt") == "https://www.globalx.ca/product/HXT"
+    assert collector.product_url("bccc.u") == "https://www.globalx.ca/product/BCCC-U"

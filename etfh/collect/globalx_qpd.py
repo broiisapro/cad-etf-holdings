@@ -170,7 +170,8 @@ class GlobalXQpdCollector:
         return source
 
     def product_url(self, ticker: str) -> str:
-        return _PRODUCT_URL.format(ticker=ticker.strip().upper())
+        slug = ticker.strip().upper().replace(".", "-")
+        return _PRODUCT_URL.format(ticker=slug)
 
     def disclosure_url(self, page: str, ticker: str) -> str:
         scored = quarterly_links(page)
