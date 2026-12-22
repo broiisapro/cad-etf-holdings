@@ -40,7 +40,7 @@ def _read(path: Path) -> pl.DataFrame:
     return pl.read_csv(path, try_parse_dates=True)
 
 
-def test_writes_the_three_aggregate_files(built: tuple[Path, BuildResult, Path]) -> None:
+def test_writes_the_four_aggregate_files(built: tuple[Path, BuildResult, Path]) -> None:
     _, result, out_dir = built
     connection = _connection(result)
     try:
@@ -51,12 +51,14 @@ def test_writes_the_three_aggregate_files(built: tuple[Path, BuildResult, Path])
         "overlap_matrix.csv",
         "concentration.csv",
         "sector_breakdown.csv",
+        "trends.csv",
     ]
     assert all(path.is_file() for path in paths)
     assert {path.name for path in out_dir.iterdir()} == {
         "overlap_matrix.csv",
         "concentration.csv",
         "sector_breakdown.csv",
+        "trends.csv",
     }
 
 
@@ -70,6 +72,7 @@ def test_columns_are_aggregates_only(built: tuple[Path, BuildResult, Path]) -> N
     matrix = _read(out_dir / "overlap_matrix.csv")
     concentration = _read(out_dir / "concentration.csv")
     breakdown = _read(out_dir / "sector_breakdown.csv")
+    trends = _read(out_dir / "trends.csv")
     assert matrix.columns == ["fund_a", "fund_b", "overlap"]
     assert concentration.columns == [
         "fund",
@@ -80,7 +83,17 @@ def test_columns_are_aggregates_only(built: tuple[Path, BuildResult, Path]) -> N
         "partial",
     ]
     assert breakdown.columns == ["fund", "as_of_date", "sector", "weight"]
-    for frame in (matrix, concentration, breakdown):
+    assert trends.columns == [
+        "fund",
+        "asof",
+        "as_of_date",
+        "n_holdings",
+        "top10_weight",
+        "hhi",
+        "turnover",
+        "partial",
+    ]
+    for frame in (matrix, concentration, breakdown, trends):
         for column in _FORBIDDEN_COLUMNS:
             assert column not in frame.columns
 
@@ -101,7 +114,12 @@ def test_no_security_names_identifiers_or_weights_leak_into_the_files(
         + holdings["isin"].drop_nulls().unique().to_list()
         + holdings["cusip"].drop_nulls().unique().to_list()
     )
-    for name in ("overlap_matrix.csv", "concentration.csv", "sector_breakdown.csv"):
+    for name in (
+        "overlap_matrix.csv",
+        "concentration.csv",
+        "sector_breakdown.csv",
+        "trends.csv",
+    ):
         text = (out_dir / name).read_text(encoding="utf-8")
         for security_name in names:
             assert security_name not in text
@@ -148,11 +166,14 @@ def test_funds_filter_limits_every_file(built: tuple[Path, BuildResult, Path]) -
     matrix = _read(out_dir / "overlap_matrix.csv")
     concentration = _read(out_dir / "concentration.csv")
     breakdown = _read(out_dir / "sector_breakdown.csv")
+    trends = _read(out_dir / "trends.csv")
     assert matrix["fund_a"].to_list() == ["SYNA"]
     assert matrix["fund_b"].to_list() == ["SYNA"]
     assert concentration["fund"].to_list() == ["SYNA"]
     assert breakdown["fund"].unique().to_list() == ["SYNA"]
     assert breakdown["weight"].sum() == pytest.approx(1.0, abs=0.02)
+    assert trends["fund"].unique().to_list() == ["SYNA"]
+    assert trends.height > 1
 
 
 def test_sector_breakdown_is_sorted_by_fund_then_weight(
