@@ -159,3 +159,43 @@ def test_include_quarterly_reports_daily_and_quarterly_separately(
     ):
         assert identifier not in public
         assert identifier not in result.output
+
+
+def test_event_study_report_prints_placebo_and_size_buckets_as_aggregates(
+    quarterly_db: Path, tmp_path: Path
+) -> None:
+    out = tmp_path / "study-robustness"
+    result = runner.invoke(
+        app,
+        [
+            "event-study",
+            "--db",
+            str(quarterly_db),
+            "--raw",
+            str(tmp_path / "raw"),
+            "--out",
+            str(out),
+            "--source",
+            "synthetic",
+            "--include-quarterly",
+        ],
+        env=_WIDE,
+    )
+    assert result.exit_code == 0, result.output
+    summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    assert summary["placebo"] is None
+    assert summary["size_buckets"] is None
+    daily = summary["by_source_kind"]["daily"]
+    assert daily["placebo"]["k"] == 50
+    assert daily["placebo"]["n_events"] == 1
+    assert daily["placebo"]["n_pseudo"] == 50
+    assert daily["placebo"]["windows"]["[0,1]"]["n_pseudo"] == 50
+    assert set(daily["size_buckets"]) == {"small", "medium", "large"}
+    assert sum(bucket["n_used"] for bucket in daily["size_buckets"].values()) == 1
+    assert "placebo CAR[0,1]:" in result.output
+    assert "upper-tail p" in result.output
+    assert "size small (" in result.output
+    public = (out / "summary.json").read_text(encoding="utf-8")
+    public += result.output
+    for identifier in ("QFUND", "DFUND", "QLISTY", "DLISTZ", "ISIN:"):
+        assert identifier not in public
