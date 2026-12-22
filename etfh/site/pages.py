@@ -218,7 +218,7 @@ def _funds_section(digest: WeeklyDigest, week_end: str) -> list[str]:
         )
     rows.append("</tbody>")
     trend_headers = (
-        '<th scope="col" class="spark">Top-10 weight trend</th>'
+        '<th scope="col" class="spark">Top-10 trend</th>'
         '<th scope="col" class="spark">Turnover trend</th>'
         if show_trend
         else ""

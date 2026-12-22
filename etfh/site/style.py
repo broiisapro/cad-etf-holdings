@@ -193,7 +193,7 @@ thead th {
   font-weight: 650;
   letter-spacing: 0.04em;
   text-transform: uppercase;
-  white-space: nowrap;
+  vertical-align: bottom;
 }
 tbody tr:last-child > * {
   border-bottom: 0;
@@ -208,6 +208,7 @@ tbody tr:nth-child(even) {
 }
 th.num {
   text-align: right;
+  white-space: normal;
 }
 .spark {
   vertical-align: middle;
