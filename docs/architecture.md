@@ -1,6 +1,6 @@
 # Architecture — cad-etf-holdings
 
-cad-etf-holdings collects the portfolio holdings that Canadian ETF issuers publish, normalizes them into one point-in-time dataset, detects changes, and computes overlap and concentration across funds. It also publishes a weekly digest of those changes and measures abnormal returns around large additions. This document is the cross-cutting design. Per-epic detail lives in `docs/epic-NN-<slug>.md`.
+cad-etf-holdings collects the portfolio holdings that Canadian ETF issuers publish, normalizes them into one point-in-time dataset, detects changes, and computes overlap and concentration across funds. It also tracks who owns each security and how funds trend, publishes a weekly digest and an aggregate dataset, and measures abnormal returns around large additions. This document is the cross-cutting design. Per-epic detail lives in `docs/epic-NN-<slug>.md`.
 
 ## 1. Goals and constraints
 
@@ -8,7 +8,7 @@ cad-etf-holdings collects the portfolio holdings that Canadian ETF issuers publi
 - **Point-in-time correctness.** Analytics as of date *t* use only files whose `known_at <= t`. A republished file is a new version, never an overwrite.
 - **No silent merges.** A holding that cannot be mapped to a security through a provided identifier, an exchange-qualified ticker or a human-reviewed name override stays unmatched and is reported.
 - **Reproducible.** `uv.lock` pins the environment; `etfh build` from the same raw store produces identical tables, the digest validates before it is rendered and the site is byte-identical for the same documents.
-- **Small and local.** ~40 funds of daily files is megabytes per month. Everything runs on one laptop; tests are offline.
+- **Small.** About 300 funds, 75 with daily files. Everything runs on one laptop or a hosted runner; tests are offline.
 
 ## 2. Data flow
 
@@ -17,59 +17,53 @@ config/sources.yaml ─┐
 config/funds.csv ────┴─> registry (terms gate)
                               │ allowed sources only
                               v
-                      collectors ──(etfh.http: limiter, robots, retries, UA)──> issuer sites
-                              │
-                              v
-             raw store (unmodified files + .meta.json, SHA-256, fetched_at)   [outside git]
-                              │                         │
-                              │                         └──> etfh verify-raw / sync-raw (SHA-256 audit)
-                              v
-                      parsers (per issuer format: CSV / XLSX / JSON / QPD PDF)
-                              │  HoldingsFrame (raw-normalized: units, columns)
-                              v
-                      validation (Pandera schema + file-level checks) ──> qa_events
-                              │ passing files only
-                              v
-                      security master (overrides → non-security ids → ISIN/CUSIP
-                      → MIC+ticker → reviewed name override) ──> unmatched + proposals
-                              │                                    │
-                              │                                    v
-                              │                        human review: etfh review approve
-                              │                                    │
-                              │                                    v
-                              │                    config/security_overrides.csv (next build)
-                              v
-                      build: file_versions, sources, holdings, holdings_changes, fund_metrics
-                              │                         (DuckDB + Parquet)
-                              ├──> analytics (as-of aware) ──> CLI · Streamlit dashboard · derived exports
-                              │
-                              ├──> etfh.events.large_additions ──> etfh.eventstudy ──> public CAR tables
-                              │                                         ^
-                              │                                         │ adjusted closes
-                              │                              etfh.prices (Tiingo, cached + budgeted)
-                              │
-                              └──> etfh.digest.build_digest (week over week, D79 policy)
-                                          │ validated document(s)
-                                          v
-                                   etfh.site.render_site ──> index.html · weeks/ · archive.html
-                                                              data/ · feed.xml · .nojekyll
-                                          │
-                                          v
-                                   GitHub Pages workflow (disabled until ETFH_PAGES=true)
+     collectors ──(etfh.http: limiter, robots, retries, UA)──> issuer sites
+       │  daily files and metrics first; quarterly only when due (etfh.quarterly)
+       v
+     raw store (unmodified files + .meta.json, SHA-256, fetched_at)   [outside git]
+       │            ├──> etfh verify-raw / sync-raw (SHA-256 audit)
+       │            └──> etfh sources --health (age of each daily source)
+       v
+     parsers (per issuer format: CSV / XLSX / JSON / QPD PDF)
+       │  HoldingsFrame (raw-normalized: units, columns)
+       v
+     validation (Pandera schema + file-level checks) ──> qa_events
+       │ passing files only
+       v
+     security master (overrides → non-security ids → ISIN/CUSIP → MIC+ticker
+       │              → reviewed name override) ──> unmatched + proposals
+       │                                              │  (names and bond keys)
+       │                                              v
+       │                                  etfh review approve ──>
+       │                                  config/security_overrides.csv
+       v
+     build: file_versions, sources, holdings, holdings_changes, fund_metrics
+       │                        (DuckDB + Parquet)
+       ├──> analytics · ownership · trends · flowcheck (all as-of aware)
+       │         └──> CLI · Streamlit dashboard · derived exports
+       ├──> etfh.dataset ──> aggregate tables, manifest, SHA256SUMS
+       ├──> etfh.events ──> etfh.eventstudy ──> public CAR tables
+       │                          ^  adjusted closes
+       │                    etfh.prices (Tiingo: planned, cached, budgeted)
+       └──> etfh.digest.build_digest (week over week, D79 policy)
+                 └──> etfh.site.render_site ──> static site + Atom feed
 ```
 
-Two scheduled workflows sit outside the laptop:
+Three scheduled workflows run outside the laptop:
 
 ```
 private data repo (broiisapro/cad-etf-holdings-data)
-        ^  raw/ pushed by the collect job (deploy key)
-        │
-  collect.yml ──> etfh collect · collect-aum · verify-raw · build · qa (markdown) · export
-        │           artifacts and job summaries carry derived aggregates only (D77)
-        v
-  derived aggregates (runner temp, 30-day artifact)
+   ^  raw/ and .etfh/quarterly_checks.json, pushed by the collect job (deploy key)
+   │
+collect.yml ──> staleness check ──> daily collect · collect-aum · verify · push
+             ──> due quarterly (time budget) · verify · push
+             ──> sources --health · build · qa · export
+             ──> ops-alert issues; derived aggregates only as artifacts (D77)
 
-  pages.yml ──> ops/build_digest.sh demo|real ──> site/ ──> actions/deploy-pages
+pages.yml   ──> ops/build_digest.sh demo|real ──> actions/deploy-pages
+dataset.yml ──> synthetic dataset artifact · real dataset release (off)
+
+Mac (consumer mode): git pull data repo ──> verify-raw · sync-raw · build · qa
 ```
 
 ## 3. Package layout
@@ -82,69 +76,69 @@ etfh/
   http.py           PoliteClient: per-host limiter, robots cache, tenacity retries,
                     conditional GET, optional request headers, gate re-check
   storage.py        raw-store layout, write/iter raw files, sidecar metadata, SHA-256
-  rawcheck.py       verify_raw_store (SHA-256 against sidecars, layout, orphans) and
-                    sync_raw_store (both-or-neither pairs, conflicts never overwritten);
-                    also runs as `python -m etfh.rawcheck verify|sync`
+  rawcheck.py       verify_raw_store and sync_raw_store (both-or-neither pairs,
+                    conflicts never overwritten); `python -m etfh.rawcheck verify|sync`
+  quarterly.py      when a quarterly disclosure is due; the last-check log
+  source_health.py  per-run source tallies and refusal rule; age of each daily source
+  backfill.py       historical quarterly disclosures, every fund-quarter reported
+  asof.py           the as-of cutoff (D30)
   schema.py         pandera.polars models: Holdings, QaEvent, HoldingsChange,
                     ParsedFundMetrics, FundMetrics; DuckDB DDL
-  units.py          weight-unit normalization (percent ↔ fraction), numeric parsing helpers
-  synthetic.py      deterministic synthetic issuer-format generator (CSV / XLSX / JSON / PDF)
-  collect/          one module per issuer (e.g. bmo.py, evolve.py, purpose.py,
-                    bmo_metrics.py, evolve_metrics.py); *_qpd.py for disclosures
+  units.py          weight-unit normalization (percent ↔ fraction), numeric parsing
+  synthetic.py      deterministic synthetic issuer-format generator
+  collect/          one module per issuer; *_qpd.py for disclosures; universe.py
+                    (fund-list discovery); _evolve_page.py (one page request a day)
   parse/            one module per issuer format; qpd_pdf.py for disclosure tables;
                     purpose_metrics.py reads NAV/AUM out of stored purpose_daily files
-  secmaster/        identifiers.py (ISIN/CUSIP check digits, MIC map, composite exchange
-                    codes), resolve.py (reviewed overrides, CASH/DERIV ids, optional FIGI
-                    ids), overrides.py, names.py (normalization and proposals), review.py
-                    (approve proposals → overrides file), openfigi.py (cached, opt-in)
+  secmaster/        identifiers.py, resolve.py, overrides.py, names.py, bondkey.py
+                    (coupon/maturity proposals), review.py, openfigi.py (cached, opt-in)
   validate.py       file-level checks → qa_events; balancing-line and commodity predicates
-  build.py          rebuild DuckDB from raw store; versions; holdings_changes; sources;
+  build.py          rebuild DuckDB from raw store; versions; changes; sources;
                     fund_metrics; review reports; diverts prices and metrics files
-  analytics.py      overlap, top-10, Herfindahl, counts, breakdowns, metrics_asof, flows
-  events.py         large_additions: point-in-time add/increase events from file_versions
-                    + holdings (never from holdings_changes)
-  eventstudy.py     run_event_study: market-adjusted / market-model CARs, t-stats,
-                    bootstrap intervals, public/internal split, write_outputs
-  prices/           PriceSource implementations and helpers:
-                    symbols.py (US-listed MIC → ticker), tiingo.py (cached, gated,
-                    budgeted), synthetic.py (deterministic offline), budget.py
-                    (PriceBudget: 50/h, 1,000/day, 500 symbols/month), frames.py
-  digest/           weekly digest document (schema_version 1): window.py (Friday-to-Friday,
-                    cutoff), policy.py (D79), compare.py (snapshot selection, changes,
-                    turnover, overlap shifts), document.py (build_digest), schema.py
-                    (validate_digest)
-  site/             static site: model.py (validated view of a digest), pages.py
-                    (index/week/archive HTML), feed.py (Atom), format.py, style.py,
-                    render.py (render_site: writes the file set, prunes stale weeks)
-  cli.py            Typer app: collect, collect-aum, parse, build, qa, overlap, changes,
-                    flows, backfill-qpd, spotcheck, export, weekly, event-study,
-                    prices fetch, verify-raw, sync-raw, review
-  dashboard/        app.py (Streamlit + Altair), demo.py (synthetic demo store),
-                    weekly.py (digest tables for the "This week" tab),
-                    quality.py (data-quality panel), format.py (number formatting)
+  qa.py             QA summary, markdown report and exit status
+  analytics.py      overlap, top-10, Herfindahl, breakdowns, metrics_asof, flows
+  ownership.py      funds holding a security, at a date or over a range
+  trends.py         daily concentration, turnover and pair overlap series
+  flowcheck.py      warnings on fund metrics and flow estimates
+  events.py         large_additions: point-in-time add/increase events
+  eventstudy.py     CARs, t-stats, bootstrap intervals, placebo, size buckets
+  prices/           symbols.py (US listing from ticker or cached OpenFIGI), tiingo.py,
+                    plan.py, synthetic.py, budget.py, frames.py
+  digest/           window.py, policy.py (D79), compare.py, ownership.py, trend.py,
+                    document.py (build_digest), schema.py (validate_digest)
+  site/             model.py, pages.py, feed.py, format.py, style.py, render.py
+  dataset.py        versioned derived-aggregates release
+  export.py         overlap matrix, concentration, sector breakdown, trends CSVs
   spotcheck.py      sampled raw values next to normalized weights
-  export.py         derived aggregates only (overlap matrix, concentration, sector breakdown)
+  cli.py            Typer app: collect, collect-aum, sources, parse, build, qa,
+                    overlap, changes, owners, trends, flows, backfill-qpd, spotcheck,
+                    export, dataset build, weekly, event-study, prices fetch,
+                    verify-raw, sync-raw, review
+  dashboard/        app.py (Streamlit + Altair), demo.py, weekly.py, owners.py,
+                    trends.py, quality.py, format.py
 config/
   sources.yaml      source registry + terms-of-use records
   funds.csv         fund universe
   security_overrides.csv   human-reviewed identifier and name overrides
   validation.yaml   weight-sum and disclosure tolerances
+scripts/
+  discover_universe.py     propose ETFs not yet tracked (never edits config)
+  make_screenshots.py      README images from the synthetic demo
 ops/
-  launchd/com.etfh.collect.plist   local daily schedule
-  run_collect.sh                   collect → collect-aum → build → qa, exit with QA's status
-  collect_guard.sh                 sleep-proof once-a-day guard for launchd
-  install_launchd.sh               installs the guard
-  actions_collect.sh               the same pass for GitHub Actions, pushing raw to the data repo
-  build_digest.sh                  demo|real → etfh weekly → site/
-  seed_data_repo.sh                verify + sync a local raw store into a data-repo checkout
+  run_collect.sh, actions_collect.sh   the collection pass (Mac, Actions)
+  collect_budget.sh                    time budgets both share
+  collect_guard.sh, install_launchd.sh, launchd/   once-a-day job; --mode sync
+  sync_from_data_repo.sh               consume the data repository
+  alert_issue.sh, check_staleness.sh   alerting
+  build_digest.sh, seed_data_repo.sh, action_pins.json
 .github/workflows/
   ci.yml            lint, types, tests (required) + secrets (gitleaks, not required)
-  collect.yml       scheduled collection (disabled until ETFH_ACTIONS_COLLECT=true)
-  pages.yml         weekly digest build + Pages deploy (disabled until ETFH_PAGES=true)
+  collect.yml       weekday collection (ETFH_ACTIONS_COLLECT)
+  pages.yml         weekly digest build + Pages deploy (ETFH_PAGES)
+  dataset.yml       weekly dataset build; real release behind ETFH_DATASET_RELEASE
 tests/
-  fixtures/raw_synthetic/  synthetic raw store (committed; generated by etfh.synthetic)
+  fixtures/raw_synthetic/  synthetic raw store (generated by etfh.synthetic)
   fixtures/digest*/        digest documents, golden weeks and a rendered-site snapshot
-  fixtures/expected_overlap.json
 ```
 
 ## 4. Core interfaces (frozen in Epic 0)
@@ -200,10 +194,15 @@ names equal, countries agree when both are known, exactly one candidate id) or
 overrides with the reviewer and date to `config/security_overrides.csv`; nothing is applied
 by the build itself.
 
+The same report carries **bond keys** (`secmaster/bondkey.py`): issuer, coupon and maturity
+parsed from a bond's name. A unique match against an identifier-backed row is proposed as
+`exact`, an ambiguous one as `fuzzy`; a name without both coupon and maturity gets none.
+
 With `--openfigi` (D47, D55) every mappable `ISIN:` or `TKR:` id — provided, derived, or
 from an override — is expressed as `FIGI:<compositeFIGI>`, so ticker-only and ISIN issuers
 share one id space. Cash, derivative and unmapped rows keep their ids; lookups are cached
-on disk and the mode is off by default.
+on disk and the mode is off by default. The cache keeps every listing of an answer, which
+`FigiLookup.listings_for` reads without a request.
 
 ## 7. Validation
 
@@ -245,6 +244,15 @@ All take an `asof` date and use the as-of query in §5:
   quarterly top-holdings list is used only when no daily file exists and is flagged
   `partial` (D42, D53). The choice reads the build's `sources` table, never a weight-sum
   heuristic.
+- `ownership.owners` and `ownership_history` list the funds holding a security. A value is
+  `weight × AUM` only when AUM for the same date is known by then. Partial lists are excluded
+  unless asked for, and are totalled separately.
+- `trends.fund_trends` and `pair_trends` give one row per calendar as-of date; turnover is
+  null whenever either side is partial.
+- `flowcheck.flow_checks` reports `aum_identity`, `shares_unit_scale`, `nav_jump`,
+  `flow_residual` and `stale_factsheet` as warnings; it never changes a flow or an exit code.
+- None of these flags a portfolio as old: a source that stops delivering is carried forward.
+  `etfh sources --health` is where staleness shows.
 
 ## 9. Collection
 
@@ -263,18 +271,35 @@ All take an `asof` date and use the as-of query in §5:
 - Collectors prefer direct download links (CSV/XLSX/JSON/PDF). A source that needs
   JavaScript with no underlying link, or that blocks the identifiable User-Agent, is marked
   unsupported rather than worked around.
+- Redirect hops are followed without a further per-host wait or a robots check of the
+  target (a known gap).
+- **Order and budgets.** `collect --kind daily` runs first, then metrics, then the quarterly
+  disclosures that are due, least recently attempted first, stopping at `--max-minutes`. A
+  source is due when the newest quarter-end at least 60 days old is missing and the issuer
+  has not answered a check in 7 days. `ops/collect_budget.sh` gives the daily pass at most 25
+  minutes and the quarterly pass what is left of about 27.
+- **Refusals.** A source whose first 3 funds end in 403 or a given-up 429, with none
+  answering, is not asked again in that run. Blocks are never worked around (D104).
+- **One page a day.** `evolve_daily` saves the product page it fetches, and
+  `evolve_metrics` stores that response without asking again.
+- **Source health.** A daily source is stale when its newest data is more than 5 business
+  days old.
+- **Alerting.** `ops/alert_issue.sh` keeps one `ops-alert` issue per key (`collect`, `pages`,
+  `source-<id>`); `ops/check_staleness.sh` fails a weekday run when the data repository has
+  nothing newer than 4 calendar days. A stale source alone does not fail the run.
+- **Consumer mode.** `ops/sync_from_data_repo.sh` pulls the data repository, verifies, copies
+  new pairs without overwriting, builds and runs QA, so the Mac need not collect.
 - **Local schedule.** `ops/install_launchd.sh` installs a `launchd` job behind
   `ops/collect_guard.sh`, which runs `ops/run_collect.sh` at most once per local day after
   18:00 (or immediately after a missed day) and stamps the day only when something was
   fetched or confirmed unchanged (D64).
 - **Scheduled collection (FR-2.3).** `.github/workflows/collect.yml` runs weekdays at
-  23:17 UTC when `vars.ETFH_ACTIONS_COLLECT == 'true'` (ships disabled, D76). It checks out
-  the private data repository with a deploy key, then `ops/actions_collect.sh` runs collect
-  → collect-aum → `verify-raw` → commits and pushes `raw/` to the data repository's branch
-  (`git -c` identity from `ETFH_GIT_NAME`/`ETFH_GIT_EMAIL`, D81) → builds into the runner's
-  temporary directory → appends `etfh qa --format markdown` to the job summary → exports
-  derived aggregates. Pushing before the build means a QA failure never loses a day's
-  files; QA's exit status is the job's. Raw files never enter the public repository, its
+  23:17 UTC with a 45-minute limit when `vars.ETFH_ACTIONS_COLLECT == 'true'`. It checks out
+  the private data repository with a deploy key; `ops/actions_collect.sh` pushes after the
+  daily pass and again after the quarterly one (`git -c` identity from
+  `ETFH_GIT_NAME`/`ETFH_GIT_EMAIL`, D81), then reports source health, builds into the
+  runner's temporary directory, appends the QA report to the job summary and exports derived
+  aggregates. QA's exit status is the job's. Raw files never enter the public repository, its
   logs, summaries or artifacts (D77).
 - **Seeding.** `ops/seed_data_repo.sh RAW_DIR DATA_CHECKOUT` verifies the local store, syncs
   it into `DATA_CHECKOUT/raw` and commits there; it never pushes.
@@ -294,9 +319,9 @@ All take an `asof` date and use the as-of query in §5:
   files, never as holdings. Price responses (`SourceKind.prices`) are diverted before the
   holdings path and get no `file_versions` row at all — they are a price cache, not a
   holdings source.
-- The price request budget lives at `<raw>/../.etfh/price_budget.json`, outside the store
-  that is synced file-for-file to the data repository, so command state never travels with
-  the data.
+- Command state lives in `<raw>/../.etfh/`, outside the store that is synced file-for-file:
+  `price_budget.json`, `quarterly_checks.json` (the only one committed to the data
+  repository) and `pages/`, the day's saved Evolve pages.
 
 ## 11. Weekly digest and the static site
 
@@ -308,11 +333,14 @@ All take an `asof` date and use the as-of query in §5:
   latest known by the week-end cutoff. The same version at both ends is `no_change_data`.
   Partial quarterly disclosures are removed before the choice, so they never mix into a
   comparison.
-- **Document.** `build_digest` returns a JSON-ready dict (`schema_version: 1`) with one entry
+- **Document.** `build_digest` returns a JSON-ready dict (`schema_version: 2`; version 1 is
+  still validated and rendered) with one entry
   per fund: status, portfolio dates, counts of adds/drops/weight changes, turnover
   (`0.5 · Σ|Δw|`), top-10 weight at both ends, flow-estimate sum, and the change lines when
   D79 permits security-level detail. It also carries overlap shifts for pairs present at both
-  cutoffs and the file/fund accounting under `quality`. Floats are rounded to 6 dp and
+  cutoffs and the file/fund accounting under `quality`. Version 2 adds `ownership` (the ten
+  securities held by most funds, at both ends of the week; named only when every holder
+  discloses) and a per-fund `trend` of up to eight weekly top-10 and turnover points. Floats are rounded to 6 dp and
   `json.dumps(doc, sort_keys=True)` is byte-stable for the same database.
   `validate_digest` rejects a malformed document before anything is rendered.
 - **Policy (D79).** `securities_disclosed` is true for an internal document, for a synthetic
@@ -321,7 +349,8 @@ All take an `asof` date and use the as-of query in §5:
   and sanitises the JSON it publishes.
 - **Site.** `etfh.site.render_site(digests, out_dir, *, site_title, base_url=None)` writes
   `index.html` (latest week, with a `table#changes`), `weeks/<week_end>.html`,
-  `archive.html`, `data/<week_end>.json`, `feed.xml` (Atom) and `.nojekyll`. No JavaScript,
+  `archive.html`, `data/<week_end>.json`, `feed.xml` (Atom) and `.nojekyll`; trends are
+  inline SVG sparklines with text alternatives. No JavaScript,
   no external requests, inline CSS with light/dark tokens, semantic tables, a demo banner on
   demo weeks and "Derived data · exploratory · not investment advice" on every page. Stale
   dated week files from an earlier run are pruned.
@@ -343,16 +372,21 @@ All take an `asof` date and use the as-of query in §5:
   fund, security, portfolio date, `known_date` (the Toronto date of the version's `known_at`),
   weights, delta and source kind. Cash, fx, derivative, balancing-line and unmatched rows
   never become events; duplicate lines for one security are summed first. Quarterly mode is
-  off by default and forms its own per-fund chain.
+  off by default (`--include-quarterly`), forms its own per-fund chain, counts additions
+  only and carries a `window_note`, since the trade date within the quarter is unknown.
 - **Prices.** `etfh.prices` implements the `PriceSource` protocol: `daily_closes(symbols,
   start, end)` returns `symbol, date, close` with split- and dividend-adjusted closes, sorted,
   and omits unknown symbols instead of failing. `symbol_for` maps only US-listed MICs
-  (`XNYS`, `XNAS`, `XASE`, `ARCX`, `BATS`) to a ticker (`BRK.B` → `BRK-B`); ISIN-only,
-  name-only, TSX and country-composite rows resolve to `None`. `TiingoPrices.from_env`
+  (`XNYS`, `XNAS`, `XASE`, `ARCX`, `BATS`) to a ticker (`BRK.B` → `BRK-B`);
+  `cached_figi_resolver` then tries the cached OpenFIGI listings and resolves a row with
+  exactly one US listing. Everything else resolves to `None`. `TiingoPrices.from_env`
   reads `TIINGO_API_KEY` (sent only as a request header, never logged or stored), goes
   through `PoliteClient`, refuses unless `tiingo_prices` passes the terms gate (D84), caches
   raw responses in the raw store and checks `PriceBudget` before every request.
   `SyntheticPrices` is the deterministic offline source used by demos and tests.
+- **Planning.** `etfh event-study --plan` (`prices/plan.py`) reads only the raw store and the
+  budget file and shows the merged date ranges and runs needed. A live run requests exactly
+  that plan and writes no results if the budget stops it.
 - **Method.** Day 0 is the first benchmark trading day on or after `known_date` (within ten
   calendar days). Simple returns are computed over a benchmark-defined trading calendar;
   `market_adjusted` uses `AR = r − r_benchmark`, `market_model` estimates OLS α/β over
@@ -361,6 +395,9 @@ All take an `asof` date and use the as-of query in §5:
   and a percentile bootstrap 95 % interval. Every skipped event is counted under
   `no_symbol`, `no_prices`, `short_estimation`, `window_incomplete` or `duplicate`, and
   `n_events = n_used + Σ skipped`.
+- **Robustness.** Daily and quarterly events are reported apart under `by_source_kind`, never
+  pooled. Each has a seeded placebo baseline (pseudo-events of the same symbol that do not
+  overlap the real window) and terciles by `weight_after`.
 - **Outputs.** `write_outputs` writes `summary.json` (aggregates, label `exploratory`),
   `car_by_day.csv` (aggregates) and `per_event.internal.csv` (security-level, internal
   only). `etfh event-study` prints only the public summary.
@@ -402,4 +439,6 @@ Raw files and the normalized holdings of real funds stay outside git, and schedu
 collection writes them to the private data repository only. Public outputs follow D79: a
 security-level line may be shown only for a synthetic fund or a source whose terms record
 `redistribution_allowed: true`; everything else is published as aggregates. Publishing real
-aggregates on Pages still requires the maintainer's explicit go-ahead.
+aggregates, on Pages (`ETFH_PAGES_REAL`) or as a dataset release (`ETFH_DATASET_RELEASE`),
+still requires the maintainer's explicit go-ahead. The dataset builder rejects
+security-level columns.
