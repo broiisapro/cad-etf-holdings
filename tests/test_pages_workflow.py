@@ -10,6 +10,7 @@ no environment variable the test did not set.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -30,6 +31,7 @@ SCRIPT = OPS_DIR / "build_digest.sh"
 ENV_BIN = Path("/usr/bin/env")
 BASH = Path("/bin/bash")
 SHARED_ACTIONS = ("actions/checkout", "astral-sh/setup-uv")
+ACTION_PINS = json.loads((OPS_DIR / "action_pins.json").read_text(encoding="utf-8"))
 
 _UV_SHIM = """#!/bin/bash
 set -u
@@ -218,6 +220,7 @@ def test_uv_and_python_are_installed_exactly_as_in_ci() -> None:
     ci_pins = _action_pins(_load(CI_WORKFLOW))
 
     assert pins["astral-sh/setup-uv"] == ci_pins["astral-sh/setup-uv"]
+    assert pins["astral-sh/setup-uv"] == ACTION_PINS["astral-sh/setup-uv"]
     assert "uv python install 3.12" in runs
     assert "uv sync --frozen" in runs
 
@@ -229,6 +232,7 @@ def test_shared_action_pins_match_ci() -> None:
     for action in SHARED_ACTIONS:
         assert action in pages_pins, action
         assert pages_pins[action] == ci_pins[action], action
+        assert pages_pins[action] == ACTION_PINS[action], action
 
 
 def test_every_action_is_pinned_to_a_version_tag() -> None:
@@ -274,7 +278,8 @@ def test_pages_artifact_is_the_rendered_site_and_keeps_hidden_files() -> None:
         and step["uses"].startswith("actions/upload-pages-artifact@")
     )
 
-    assert step["uses"] == "actions/upload-pages-artifact@v5"
+    expected = f"actions/upload-pages-artifact@{ACTION_PINS['actions/upload-pages-artifact']}"
+    assert step["uses"] == expected
     assert step["with"]["path"] == "site"
     assert step["with"]["include-hidden-files"] is True
 
@@ -293,7 +298,7 @@ def test_deploy_job_has_the_pages_permissions_environment_and_action() -> None:
     steps = _steps(deploy)
     assert len(steps) == 1
     assert steps[0]["id"] == "deployment"
-    assert steps[0]["uses"] == "actions/deploy-pages@v5"
+    assert steps[0]["uses"] == f"actions/deploy-pages@{ACTION_PINS['actions/deploy-pages']}"
 
 
 # ---------------------------------------------------------------------------

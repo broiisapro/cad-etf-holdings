@@ -9,6 +9,7 @@ the script's commit and push touch nothing but ``tmp_path`` and no network.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -25,6 +26,7 @@ WORKFLOW = REPO_ROOT / ".github" / "workflows" / "collect.yml"
 CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 ENV_BIN = Path("/usr/bin/env")
 BASH = Path("/bin/bash")
+ACTION_PINS = json.loads((OPS_DIR / "action_pins.json").read_text(encoding="utf-8"))
 
 _GIT_NAME = "Fixture Collector"
 _GIT_EMAIL = "collector@example.com"
@@ -457,6 +459,7 @@ def test_workflow_pins_the_same_actions_as_ci() -> None:
     collect = _used_actions(_workflow())
     for action in ("actions/checkout", "astral-sh/setup-uv"):
         assert _versions(collect, action), f"{action} is missing from collect.yml"
+        assert _versions(collect, action) == {ACTION_PINS[action]}, action
         assert _versions(collect, action) == _versions(ci, action), action
 
 
@@ -464,7 +467,8 @@ def test_workflow_checks_out_the_private_data_repository() -> None:
     checkouts = [
         step
         for step in _steps()
-        if step.get("uses") == "actions/checkout@v7" and step.get("with", {}).get("path") == "data"
+        if step.get("uses") == f"actions/checkout@{ACTION_PINS['actions/checkout']}"
+        and step.get("with", {}).get("path") == "data"
     ]
     assert len(checkouts) == 1
     options = checkouts[0]["with"]
@@ -491,6 +495,7 @@ def test_workflow_artifact_holds_only_derived_aggregates() -> None:
         step for step in _steps() if str(step.get("uses", "")).startswith("actions/upload-artifact")
     ]
     assert len(uploads) == 1
+    assert uploads[0]["uses"] == f"actions/upload-artifact@{ACTION_PINS['actions/upload-artifact']}"
     options = uploads[0]["with"]
     assert options["retention-days"] == 30
     assert options["path"] == "${{ runner.temp }}/aggregates"
