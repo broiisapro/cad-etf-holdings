@@ -1,0 +1,218 @@
+{
+  "snapshot_2026_11_02": {
+    "query": "NWM",
+    "security_id": "ISIN:CA600000AA15",
+    "security_name": "Northwind Materials Inc.",
+    "asof": "2026-11-02",
+    "include_partial": false,
+    "owners": [
+      {
+        "fund": "SYNA",
+        "as_of_date": "2026-11-02",
+        "weight": "0.0654",
+        "aum": null,
+        "value": null,
+        "currency": null,
+        "source_id": "syn_csv",
+        "source_kind": "daily",
+        "partial": false
+      },
+      {
+        "fund": "SYNE",
+        "as_of_date": "2026-11-02",
+        "weight": "0.0540",
+        "aum": null,
+        "value": null,
+        "currency": null,
+        "source_id": "syn_json",
+        "source_kind": "daily",
+        "partial": false
+      },
+      {
+        "fund": "SYNB",
+        "as_of_date": "2026-11-02",
+        "weight": "0.0362",
+        "aum": null,
+        "value": null,
+        "currency": null,
+        "source_id": "syn_xlsx",
+        "source_kind": "daily",
+        "partial": false
+      }
+    ],
+    "totals": {
+      "n_funds": 3,
+      "weight": "0.1556",
+      "value": null,
+      "n_funds_with_value": 0
+    },
+    "partial_totals": {
+      "n_funds": 0,
+      "weight": "0.0000",
+      "value": "0.00",
+      "n_funds_with_value": 0
+    }
+  },
+  "snapshot_2026_11_03": {
+    "query": "NWM",
+    "security_id": "ISIN:CA600000AA15",
+    "security_name": "Northwind Materials Inc.",
+    "asof": "2026-11-03",
+    "include_partial": false,
+    "owners": [
+      {
+        "fund": "SYNE",
+        "as_of_date": "2026-11-02",
+        "weight": "0.0540",
+        "aum": null,
+        "value": null,
+        "currency": null,
+        "source_id": "syn_json",
+        "source_kind": "daily",
+        "partial": false
+      },
+      {
+        "fund": "SYNA",
+        "as_of_date": "2026-11-03",
+        "weight": "0.0002",
+        "aum": null,
+        "value": null,
+        "currency": null,
+        "source_id": "syn_csv",
+        "source_kind": "daily",
+        "partial": false
+      },
+      {
+        "fund": "SYNB",
+        "as_of_date": "2026-11-02",
+        "weight": "0.0002",
+        "aum": null,
+        "value": null,
+        "currency": null,
+        "source_id": "syn_xlsx",
+        "source_kind": "daily",
+        "partial": false
+      }
+    ],
+    "totals": {
+      "n_funds": 3,
+      "weight": "0.0544",
+      "value": null,
+      "n_funds_with_value": 0
+    },
+    "partial_totals": {
+      "n_funds": 0,
+      "weight": "0.0000",
+      "value": "0.00",
+      "n_funds_with_value": 0
+    }
+  },
+  "history_2026_10_29_2026_11_03": {
+    "query": "NWM",
+    "security_id": "ISIN:CA600000AA15",
+    "security_name": "Northwind Materials Inc.",
+    "start": "2026-10-29",
+    "end": "2026-11-03",
+    "include_partial": false,
+    "rows": [
+      {
+        "asof": "2026-10-29",
+        "n_funds": 3,
+        "total_weight": "0.1487",
+        "total_value": null,
+        "n_funds_with_value": 0,
+        "n_partial_funds": 0,
+        "partial_weight": "0.0000",
+        "partial_value": "0.00",
+        "n_partial_funds_with_value": 0
+      },
+      {
+        "asof": "2026-10-30",
+        "n_funds": 3,
+        "total_weight": "0.1410",
+        "total_value": null,
+        "n_funds_with_value": 0,
+        "n_partial_funds": 0,
+        "partial_weight": "0.0000",
+        "partial_value": "0.00",
+        "n_partial_funds_with_value": 0
+      },
+      {
+        "asof": "2026-10-31",
+        "n_funds": 3,
+        "total_weight": "0.1450",
+        "total_value": null,
+        "n_funds_with_value": 0,
+        "n_partial_funds": 0,
+        "partial_weight": "0.0000",
+        "partial_value": "0.00",
+        "n_partial_funds_with_value": 0
+      },
+      {
+        "asof": "2026-11-01",
+        "n_funds": 3,
+        "total_weight": "0.1450",
+        "total_value": null,
+        "n_funds_with_value": 0,
+        "n_partial_funds": 0,
+        "partial_weight": "0.0000",
+        "partial_value": "0.00",
+        "n_partial_funds_with_value": 0
+      },
+      {
+        "asof": "2026-11-02",
+        "n_funds": 3,
+        "total_weight": "0.1556",
+        "total_value": null,
+        "n_funds_with_value": 0,
+        "n_partial_funds": 0,
+        "partial_weight": "0.0000",
+        "partial_value": "0.00",
+        "n_partial_funds_with_value": 0
+      },
+      {
+        "asof": "2026-11-03",
+        "n_funds": 3,
+        "total_weight": "0.0544",
+        "total_value": null,
+        "n_funds_with_value": 0,
+        "n_partial_funds": 0,
+        "partial_weight": "0.0000",
+        "partial_value": "0.00",
+        "n_partial_funds_with_value": 0
+      }
+    ]
+  },
+  "mic_ticker_mapl_2026_11_02": {
+    "query": "XTSE:MAPL",
+    "security_id": "TKR:XTSE:MAPL",
+    "security_name": "Maple Ridge Resources Inc.",
+    "asof": "2026-11-02",
+    "include_partial": false,
+    "owners": [
+      {
+        "fund": "SYNA",
+        "as_of_date": "2026-11-02",
+        "weight": "0.0626",
+        "aum": null,
+        "value": null,
+        "currency": null,
+        "source_id": "syn_csv",
+        "source_kind": "daily",
+        "partial": false
+      }
+    ],
+    "totals": {
+      "n_funds": 1,
+      "weight": "0.0626",
+      "value": null,
+      "n_funds_with_value": 0
+    },
+    "partial_totals": {
+      "n_funds": 0,
+      "weight": "0.0000",
+      "value": "0.00",
+      "n_funds_with_value": 0
+    }
+  }
+}

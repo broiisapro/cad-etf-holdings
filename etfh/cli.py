@@ -25,6 +25,11 @@ Commands:
   estimated creation/redemption flows (D67) and always the method line. A fund
   that has holdings but no metrics yet is reported as such (exit 0), never as
   an unknown fund; unknown funds still exit 2.
+- ``owners QUERY --db PATH [--asof D | --from D1 --to D2] [--include-partial]
+  [--json]`` resolves a security by id, MIC-qualified/bare ticker or exact
+  normalized name and lists the funds holding it point-in-time, or its daily
+  ownership history; quarterly/partial lists are excluded unless requested and
+  are never summed into daily totals.
 - ``backfill-qpd --issuer ISSUER --quarters N --raw DIR [--config DIR]``
   fetches historical quarterly disclosures and reports every fund-quarter as
   fetched, present or missing.
@@ -92,6 +97,9 @@ from etfh.events import large_additions
 from etfh.eventstudy import EventStudyResult, run_event_study, write_outputs
 from etfh.export import export_aggregates
 from etfh.http import PoliteClient
+from etfh.ownership import AmbiguousSecurityError, SecurityNotFoundError, resolve_security
+from etfh.ownership import owners as compute_owners
+from etfh.ownership import ownership_history as compute_ownership_history
 from etfh.parse.registry import find_parser
 from etfh.prices import (
     ApiKeyMissingError,
@@ -505,6 +513,137 @@ def flows(
             f"shares={shares} nav={nav} flow={flow}"
         )
     typer.echo(f"method: {method}")
+
+
+@app.command()
+def owners(
+    query: Annotated[
+        str,
+        typer.Argument(help="security id, MIC-qualified/bare ticker or exact normalized name"),
+    ],
+    db: Annotated[Path, typer.Option("--db", help="built DuckDB file")],
+    asof: Annotated[
+        str | None,
+        typer.Option("--asof", help="known-by date (default: today); YYYY-MM-DD or 'today'"),
+    ] = None,
+    from_date: Annotated[
+        str | None,
+        typer.Option("--from", help="history start as-of date (requires --to)"),
+    ] = None,
+    to_date: Annotated[
+        str | None,
+        typer.Option("--to", help="history end as-of date (requires --from)"),
+    ] = None,
+    json_output: Annotated[
+        bool, typer.Option("--json", help="print machine-readable JSON")
+    ] = False,
+    include_partial: Annotated[
+        bool,
+        typer.Option(
+            "--include-partial",
+            help="include quarterly/partial lists, flagged and never mixed into daily totals",
+        ),
+    ] = False,
+) -> None:
+    """Show which tracked funds hold a security, and how that changed over time.
+
+    ``QUERY`` is a security id (``ISIN:``/``CUSIP:``/``TKR:``/``FIGI:``), an
+    exact ticker (``XTSE:MAPL`` or bare ``MAPL``, which exits 2 when ambiguous)
+    or an exact normalized security name. ``--asof D`` prints the snapshot known
+    by ``D``; ``--from D1 --to D2`` prints one aggregate row per as-of date.
+    Value is ``weight * AUM`` only when the fund's published AUM for the same
+    date is known by then. Quarterly disclosures and ``partial_list`` daily
+    files are excluded by default; ``--include-partial`` lists them flagged and
+    keeps them out of the daily totals (D52).
+    """
+    if (from_date is None) != (to_date is None):
+        typer.echo("error: --from and --to must be given together", err=True)
+        raise typer.Exit(code=2)
+    if from_date is not None and asof is not None:
+        typer.echo("error: --asof cannot be combined with --from/--to", err=True)
+        raise typer.Exit(code=2)
+    history = from_date is not None and to_date is not None
+    if history:
+        assert from_date is not None and to_date is not None
+        start = _parse_date(from_date, "--from")
+        end = _parse_date(to_date, "--to")
+        if start > end:
+            typer.echo("error: --from must not be after --to", err=True)
+            raise typer.Exit(code=2)
+    else:
+        asof_date = (
+            _parse_date(asof, "--asof") if asof is not None else _parse_date("today", "--asof")
+        )
+    connection = _connect(db)
+    try:
+        try:
+            security_id = resolve_security(connection, query)
+        except SecurityNotFoundError:
+            typer.echo(f"error: no security matches {query!r} in {db}", err=True)
+            raise typer.Exit(code=2) from None
+        except AmbiguousSecurityError as error:
+            typer.echo(
+                f"error: {query!r} matches more than one security; "
+                "use the security id or a MIC-qualified ticker:",
+                err=True,
+            )
+            for row in error.candidates.iter_rows(named=True):
+                typer.echo(
+                    f"  {row['security_id']}  {row['security_ticker'] or '-'} "
+                    f"{row['exchange'] or '-'}  {row['security_name']}",
+                    err=True,
+                )
+            raise typer.Exit(code=2) from None
+        security_name = _security_display_name(connection, security_id)
+        if history:
+            history_frame = compute_ownership_history(
+                connection,
+                security_id,
+                start,
+                end,
+                include_partial=include_partial,
+            )
+        else:
+            owners_frame = compute_owners(
+                connection,
+                security_id,
+                asof_date,
+                include_partial=include_partial,
+            )
+    finally:
+        connection.close()
+
+    if history:
+        if json_output:
+            typer.echo(
+                _ownership_history_json(
+                    query,
+                    security_id,
+                    security_name,
+                    start,
+                    end,
+                    include_partial,
+                    history_frame,
+                )
+            )
+            return
+        _print_ownership_history(
+            security_id, security_name, start, end, include_partial, history_frame
+        )
+        return
+    if json_output:
+        typer.echo(
+            _owners_snapshot_json(
+                query,
+                security_id,
+                security_name,
+                asof_date,
+                include_partial,
+                owners_frame,
+            )
+        )
+        return
+    _print_owners_snapshot(security_id, security_name, asof_date, include_partial, owners_frame)
 
 
 @app.command("backfill-qpd")
@@ -1541,6 +1680,170 @@ def _display_number(value: float | None, places: int, *, sign: bool = False) -> 
         return "-"
     flag = "+" if sign else ""
     return f"{float(value):{flag},.{places}f}"
+
+
+def _security_display_name(con: duckdb.DuckDBPyConnection, security_id: str) -> str:
+    row = con.execute(
+        "SELECT security_name FROM holdings WHERE security_id = ? ORDER BY security_name LIMIT 1",
+        [security_id],
+    ).fetchone()
+    return str(row[0]) if row is not None else security_id
+
+
+def _owners_snapshot_json(
+    query: str,
+    security_id: str,
+    security_name: str,
+    asof: date,
+    include_partial: bool,
+    frame: pl.DataFrame,
+) -> str:
+    rows = [
+        {
+            "fund": row["fund"],
+            "as_of_date": row["as_of_date"].isoformat(),
+            "weight": f"{row['weight']:.4f}",
+            "aum": _decimal_or_none(row["aum"], 2),
+            "value": _decimal_or_none(row["value"], 2),
+            "currency": row["currency"],
+            "source_id": row["source_id"],
+            "source_kind": row["source_kind"],
+            "partial": bool(row["partial"]),
+        }
+        for row in frame.iter_rows(named=True)
+    ]
+    complete = frame.filter(~pl.col("partial")) if frame.height else frame
+    partial = frame.filter(pl.col("partial")) if frame.height else frame
+    payload = {
+        "query": query,
+        "security_id": security_id,
+        "security_name": security_name,
+        "asof": asof.isoformat(),
+        "include_partial": include_partial,
+        "owners": rows,
+        "totals": _owner_totals_json(complete),
+        "partial_totals": _owner_totals_json(partial),
+    }
+    return json.dumps(payload, indent=2, ensure_ascii=False)
+
+
+def _owner_totals_json(frame: pl.DataFrame) -> dict[str, object]:
+    if frame.height == 0:
+        return {"n_funds": 0, "weight": "0.0000", "value": "0.00", "n_funds_with_value": 0}
+    weights = [float(value) for value in frame["weight"].to_list()]
+    values = [float(value) for value in frame["value"].to_list() if value is not None]
+    return {
+        "n_funds": frame.height,
+        "weight": f"{sum(weights):.4f}",
+        "value": f"{sum(values):.2f}" if values else None,
+        "n_funds_with_value": len(values),
+    }
+
+
+def _print_owners_snapshot(
+    security_id: str,
+    security_name: str,
+    asof: date,
+    include_partial: bool,
+    frame: pl.DataFrame,
+) -> None:
+    complete = frame.filter(~pl.col("partial")) if frame.height else frame
+    partial = frame.filter(pl.col("partial")) if frame.height else frame
+    typer.echo(f"{security_id}  {security_name}")
+    typer.echo(f"owners as of {asof.isoformat()}: {complete.height} fund(s)")
+    for row in frame.iter_rows(named=True):
+        tag = "  [partial]" if row["partial"] else ""
+        typer.echo(
+            f"  {row['fund']}  weight={row['weight']:.4f}  "
+            f"value={_display_number(row['value'], 2)}  "
+            f"aum={_display_number(row['aum'], 2)}  "
+            f"source={row['source_kind']}  as_of={row['as_of_date'].isoformat()}{tag}"
+        )
+    typer.echo(
+        f"total: {complete.height} fund(s), weight={_owner_weight_sum(complete):.4f}, "
+        f"value={_display_number(_owner_value_sum(complete), 2)}"
+    )
+    if include_partial:
+        typer.echo(
+            f"partial lists (not mixed into totals): {partial.height} fund(s), "
+            f"weight={_owner_weight_sum(partial):.4f}, "
+            f"value={_display_number(_owner_value_sum(partial), 2)}"
+        )
+
+
+def _owner_weight_sum(frame: pl.DataFrame) -> float:
+    if frame.height == 0:
+        return 0.0
+    return sum(float(value) for value in frame["weight"].to_list())
+
+
+def _owner_value_sum(frame: pl.DataFrame) -> float | None:
+    if frame.height == 0:
+        return 0.0
+    values = [float(value) for value in frame["value"].to_list() if value is not None]
+    return sum(values) if values else None
+
+
+def _ownership_history_json(
+    query: str,
+    security_id: str,
+    security_name: str,
+    start: date,
+    end: date,
+    include_partial: bool,
+    frame: pl.DataFrame,
+) -> str:
+    rows = [
+        {
+            "asof": row["asof"].isoformat(),
+            "n_funds": row["n_funds"],
+            "total_weight": f"{row['total_weight']:.4f}",
+            "total_value": _decimal_or_none(row["total_value"], 2),
+            "n_funds_with_value": row["n_funds_with_value"],
+            "n_partial_funds": row["n_partial_funds"],
+            "partial_weight": f"{row['partial_weight']:.4f}",
+            "partial_value": _decimal_or_none(row["partial_value"], 2),
+            "n_partial_funds_with_value": row["n_partial_funds_with_value"],
+        }
+        for row in frame.iter_rows(named=True)
+    ]
+    payload = {
+        "query": query,
+        "security_id": security_id,
+        "security_name": security_name,
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "include_partial": include_partial,
+        "rows": rows,
+    }
+    return json.dumps(payload, indent=2, ensure_ascii=False)
+
+
+def _print_ownership_history(
+    security_id: str,
+    security_name: str,
+    start: date,
+    end: date,
+    include_partial: bool,
+    frame: pl.DataFrame,
+) -> None:
+    typer.echo(f"{security_id}  {security_name}")
+    typer.echo(
+        f"ownership history {start.isoformat()}..{end.isoformat()}: {frame.height} as-of date(s)"
+    )
+    for row in frame.iter_rows(named=True):
+        line = (
+            f"  {row['asof'].isoformat()}  funds={row['n_funds']}  "
+            f"weight={row['total_weight']:.4f}  "
+            f"value={_display_number(row['total_value'], 2)}"
+        )
+        if include_partial:
+            line += (
+                f"  partial_funds={row['n_partial_funds']}  "
+                f"partial_weight={row['partial_weight']:.4f}  "
+                f"partial_value={_display_number(row['partial_value'], 2)}"
+            )
+        typer.echo(line)
 
 
 def _overlap_json(result: OverlapResult) -> str:
