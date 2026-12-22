@@ -101,6 +101,13 @@
       "ticker": "SYNA",
       "top10_weight_end": 0.5136,
       "top10_weight_start": 0.6269,
+      "trend": [
+        {
+          "top10_weight": 0.5136,
+          "turnover": 0.4116,
+          "week_end": "2026-11-03"
+        }
+      ],
       "turnover": 0.4116
     },
     {
@@ -203,6 +210,13 @@
       "ticker": "SYNB",
       "top10_weight_end": 0.5336,
       "top10_weight_start": 0.7001,
+      "trend": [
+        {
+          "top10_weight": 0.5336,
+          "turnover": 0.3633,
+          "week_end": "2026-11-03"
+        }
+      ],
       "turnover": 0.3633
     },
     {
@@ -305,11 +319,102 @@
       "ticker": "SYNE",
       "top10_weight_end": 0.6203,
       "top10_weight_start": 0.6442,
+      "trend": [
+        {
+          "top10_weight": 0.6203,
+          "turnover": 0.27335,
+          "week_end": "2026-11-03"
+        }
+      ],
       "turnover": 0.27335
     }
   ],
   "known_by": "2026-11-04T05:00:00+00:00",
   "overlap_shifts": [],
+  "ownership": {
+    "securities": [
+      {
+        "delta": 0,
+        "n_funds_end": 3,
+        "n_funds_start": 3,
+        "securities_disclosed": true,
+        "security_id": "ISIN:CA600000AA15",
+        "security_name": "Northwind Materials Inc."
+      },
+      {
+        "delta": 0,
+        "n_funds_end": 3,
+        "n_funds_start": 3,
+        "securities_disclosed": true,
+        "security_id": "ISIN:CA600002AA70",
+        "security_name": "Cedarline Energy Corp."
+      },
+      {
+        "delta": 0,
+        "n_funds_end": 3,
+        "n_funds_start": 3,
+        "securities_disclosed": true,
+        "security_id": "ISIN:CA600005AA02",
+        "security_name": "Fairhaven Financial Group"
+      },
+      {
+        "delta": 0,
+        "n_funds_end": 3,
+        "n_funds_start": 3,
+        "securities_disclosed": true,
+        "security_id": "ISIN:CA600006AA84",
+        "security_name": "Glenora Utilities Inc."
+      },
+      {
+        "delta": 0,
+        "n_funds_end": 2,
+        "n_funds_start": 2,
+        "securities_disclosed": true,
+        "security_id": "ISIN:CA600008AA41",
+        "security_name": "Ironbridge Steel Inc."
+      },
+      {
+        "delta": 0,
+        "n_funds_end": 2,
+        "n_funds_start": 2,
+        "securities_disclosed": true,
+        "security_id": "ISIN:CA600010AA05",
+        "security_name": "Kestrel Aerospace Inc."
+      },
+      {
+        "delta": 0,
+        "n_funds_end": 2,
+        "n_funds_start": 2,
+        "securities_disclosed": true,
+        "security_id": "ISIN:CA600021AA77",
+        "security_name": "Vermilion Distillers Corp."
+      },
+      {
+        "delta": 0,
+        "n_funds_end": 2,
+        "n_funds_start": 2,
+        "securities_disclosed": true,
+        "security_id": "ISIN:CA600022AA50",
+        "security_name": "Westmount Power Corp."
+      },
+      {
+        "delta": 0,
+        "n_funds_end": 2,
+        "n_funds_start": 2,
+        "securities_disclosed": true,
+        "security_id": "ISIN:CA600023AA34",
+        "security_name": "Yarrow Biotech Inc."
+      },
+      {
+        "delta": 0,
+        "n_funds_end": 2,
+        "n_funds_start": 2,
+        "securities_disclosed": true,
+        "security_id": "ISIN:CA600025AA81",
+        "security_name": "Brighton Paper Corp."
+      }
+    ]
+  },
   "public": true,
   "quality": {
     "files_excluded": 2,
@@ -320,7 +425,7 @@
       "SYNF"
     ]
   },
-  "schema_version": 1,
+  "schema_version": 2,
   "week_end": "2026-11-03",
   "week_start": "2026-10-27"
 }

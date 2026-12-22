@@ -55,6 +55,7 @@ __all__ = [
     "Snapshot",
     "WeekComparison",
     "compare_week",
+    "security_positions",
     "top_weight",
 ]
 
@@ -200,6 +201,22 @@ def top_weight(rows: pl.DataFrame, top_n: int = 10) -> float:
     if weights.is_empty():
         return 0.0
     return float(weights.sort(descending=True).head(top_n).sum())
+
+
+def security_positions(rows: pl.DataFrame) -> pl.DataFrame:
+    """Identified securities a snapshot holds, with weights summed per identifier.
+
+    Cash, fx and derivative rows and unmatched rows (null ``security_id``) are
+    excluded; duplicate lines for one security are summed, and only a positive
+    summed weight counts as holding it (a short or zero position does not).
+    Columns: ``security_id``, ``security_name``, ``weight``, sorted by
+    identifier and name.
+    """
+    keyed = _keyed(rows)
+    positions = keyed.filter(pl.col("security_id").is_not_null() & (pl.col("weight") > 0.0))
+    return positions.select("security_id", "security_name", "weight").sort(
+        ["security_id", "security_name"]
+    )
 
 
 def _versions(con: duckdb.DuckDBPyConnection, fund: str, cutoff: datetime) -> pl.DataFrame:

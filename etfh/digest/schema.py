@@ -1,4 +1,4 @@
-"""Schema of the weekly digest document (``schema_version`` 1, interfaces-08 §3).
+"""Schema of the weekly digest document (``schema_version`` 2; v1 still read).
 
 ``validate_digest`` is the single place that decides whether a document may be
 handed to the static-site renderer, the dashboard or the CLI. It checks the
@@ -8,6 +8,12 @@ publication rule. It raises :class:`ValueError` with the path of the first
 problem, so a caller can point at the exact field::
 
     funds[3].counts.adds: expected >= 0, got -1
+
+``schema_version`` 2 adds the top-level ``ownership`` list (the securities held
+by the most tracked funds, with the change in the count of holding funds over
+the week) and one ``trend`` list per fund (up to eight weekly points of top-10
+weight and turnover). Documents that declare ``schema_version`` 1 are still
+validated against the narrower v1 key sets, so older digests remain readable.
 
 The document is JSON-ready: only ``str``, ``int``, ``float``, ``bool``,
 ``None``, ``list`` and ``dict`` values, and every float already rounded to
@@ -33,11 +39,20 @@ __all__ = [
     "STATUS_NEW_IN_WINDOW",
     "STATUS_NO_CHANGE_DATA",
     "STATUS_OK",
+    "SUPPORTED_SCHEMA_VERSIONS",
+    "TREND_WEEKS",
     "round_value",
     "validate_digest",
 ]
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+
+#: Schema versions ``validate_digest`` accepts: v1 documents are unchanged and
+#: remain valid, v2 adds ``ownership`` and per-fund ``trend``.
+SUPPORTED_SCHEMA_VERSIONS = frozenset({1, SCHEMA_VERSION})
+
+#: How many weekly points a fund's ``trend`` series covers at most.
+TREND_WEEKS = 8
 
 #: Decimal places every float in the document is rounded to.
 DECIMALS = 6
@@ -52,7 +67,7 @@ STATUS_NO_CHANGE_DATA = "no_change_data"
 #: The statuses a fund entry can carry.
 FUND_STATUSES = frozenset({STATUS_OK, STATUS_NEW_IN_WINDOW, STATUS_NO_CHANGE_DATA})
 
-_TOP_LEVEL_KEYS = frozenset(
+_TOP_LEVEL_KEYS_V1 = frozenset(
     {
         "schema_version",
         "week_start",
@@ -65,7 +80,8 @@ _TOP_LEVEL_KEYS = frozenset(
         "quality",
     }
 )
-_FUND_KEYS = frozenset(
+_TOP_LEVEL_KEYS_V2 = _TOP_LEVEL_KEYS_V1 | {"ownership"}
+_FUND_KEYS_V1 = frozenset(
     {
         "ticker",
         "issuer",
@@ -84,6 +100,19 @@ _FUND_KEYS = frozenset(
         "changes",
     }
 )
+_FUND_KEYS_V2 = _FUND_KEYS_V1 | {"trend"}
+_OWNERSHIP_KEYS = frozenset({"securities"})
+_OWNERSHIP_SECURITY_KEYS = frozenset(
+    {
+        "securities_disclosed",
+        "security_id",
+        "security_name",
+        "n_funds_start",
+        "n_funds_end",
+        "delta",
+    }
+)
+_TREND_KEYS = frozenset({"week_end", "top10_weight", "turnover"})
 _COUNT_KEYS = frozenset({"adds", "drops", "weight_changes"})
 _CHANGE_KEYS = frozenset(
     {"change_type", "security_id", "security_name", "weight_before", "weight_after", "delta"}
@@ -102,17 +131,23 @@ def round_value(value: float) -> float:
 def validate_digest(doc: Mapping[str, Any]) -> None:
     """Validate a digest document, raising :class:`ValueError` on the first problem.
 
-    The check is strict: keys that are not part of ``schema_version`` 1 fail as
+    The check is strict: keys that are not part of the declared version fail as
     loudly as missing ones, so a producer and its consumers cannot drift apart
-    silently.
+    silently. Versions 1 and 2 are accepted; see :data:`SUPPORTED_SCHEMA_VERSIONS`.
     """
     if not isinstance(doc, Mapping):
         _fail("document", f"expected an object, got {_kind(doc)}")
-    _exact_keys(doc, _TOP_LEVEL_KEYS, "document")
-
+    if "schema_version" not in doc:
+        _fail("document", "missing key 'schema_version'")
     version = _integer(doc["schema_version"], "schema_version", minimum=1)
-    if version != SCHEMA_VERSION:
-        _fail("schema_version", f"expected {SCHEMA_VERSION}, got {version}")
+    if version not in SUPPORTED_SCHEMA_VERSIONS:
+        _fail(
+            "schema_version",
+            f"expected one of {sorted(SUPPORTED_SCHEMA_VERSIONS)}, got {version}",
+        )
+    _exact_keys(
+        doc, _TOP_LEVEL_KEYS_V2 if version == SCHEMA_VERSION else _TOP_LEVEL_KEYS_V1, "document"
+    )
 
     end = _date(doc["week_end"], "week_end")
     start = _date(doc["week_start"], "week_start")
@@ -130,7 +165,15 @@ def validate_digest(doc: Mapping[str, Any]) -> None:
     entries = _list(doc["funds"], "funds")
     tickers: list[str] = []
     for index, entry in enumerate(entries):
-        tickers.append(_fund_entry(entry, f"funds[{index}]", public=public))
+        tickers.append(
+            _fund_entry(
+                entry,
+                f"funds[{index}]",
+                public=public,
+                version=version,
+                week_end=end,
+            )
+        )
     _check_order(
         tickers,
         sorted(tickers),
@@ -139,13 +182,15 @@ def validate_digest(doc: Mapping[str, Any]) -> None:
     )
     _check_unique(tickers, "funds", "ticker")
 
+    if version == SCHEMA_VERSION:
+        _ownership(doc["ownership"], public=public, fund_count=len(tickers))
     _overlap_shifts(doc["overlap_shifts"], set(tickers))
     _quality(doc["quality"], set(tickers))
 
 
-def _fund_entry(entry: object, path: str, *, public: bool) -> str:
+def _fund_entry(entry: object, path: str, *, public: bool, version: int, week_end: date) -> str:
     fields = _mapping(entry, path)
-    _exact_keys(fields, _FUND_KEYS, path)
+    _exact_keys(fields, _FUND_KEYS_V2 if version == SCHEMA_VERSION else _FUND_KEYS_V1, path)
     ticker = _text(fields["ticker"], f"{path}.ticker")
     _text(fields["issuer"], f"{path}.issuer")
     _text(fields["name"], f"{path}.name")
@@ -228,6 +273,14 @@ def _fund_entry(entry: object, path: str, *, public: bool) -> str:
                 f"{path}.top10_weight_end",
                 "no_change_data requires the same concentration at both ends",
             )
+    if version == SCHEMA_VERSION:
+        _trend(
+            fields["trend"],
+            f"{path}.trend",
+            week_end=week_end,
+            top10_weight_end=top_end,
+            turnover=turnover,
+        )
     return ticker
 
 
@@ -256,6 +309,112 @@ def _change(change: object, path: str) -> tuple[str, str, float]:
     if kind == "weight_change" and delta == 0.0:
         _fail(f"{path}.delta", "a weight_change needs a non-zero delta")
     return kind, identifier, delta
+
+
+def _ownership(value: object, *, public: bool, fund_count: int) -> None:
+    ownership = _mapping(value, "ownership")
+    _exact_keys(ownership, _OWNERSHIP_KEYS, "ownership")
+    entries = _list(ownership["securities"], "ownership.securities")
+    order: list[tuple[int, int, bool, str]] = []
+    identifiers: list[str] = []
+    for index, entry in enumerate(entries):
+        path = f"ownership.securities[{index}]"
+        fields = _mapping(entry, path)
+        _exact_keys(fields, _OWNERSHIP_SECURITY_KEYS, path)
+        disclosed = _boolean(fields["securities_disclosed"], f"{path}.securities_disclosed")
+        if not public and not disclosed:
+            _fail(
+                f"{path}.securities_disclosed",
+                "must be true in an internal document (public=false; D79)",
+            )
+        identifier = fields["security_id"]
+        name = fields["security_name"]
+        if disclosed:
+            identifier = _text(identifier, f"{path}.security_id")
+            _text(name, f"{path}.security_name")
+            identifiers.append(identifier)
+            sort_id = identifier
+        else:
+            if identifier is not None:
+                _fail(
+                    f"{path}.security_id",
+                    "must be null when securities_disclosed is false (D79)",
+                )
+            if name is not None:
+                _fail(
+                    f"{path}.security_name",
+                    "must be null when securities_disclosed is false (D79)",
+                )
+            sort_id = ""
+        start = _integer(fields["n_funds_start"], f"{path}.n_funds_start", minimum=0)
+        end = _integer(fields["n_funds_end"], f"{path}.n_funds_end", minimum=0)
+        if start > fund_count:
+            _fail(f"{path}.n_funds_start", f"expected <= {fund_count} (funds), got {start}")
+        if end > fund_count:
+            _fail(f"{path}.n_funds_end", f"expected <= {fund_count} (funds), got {end}")
+        if start == 0 and end == 0:
+            _fail(path, "a security must be held by at least one tracked fund at start or end")
+        delta = _integer(fields["delta"], f"{path}.delta")
+        if delta != end - start:
+            _fail(
+                f"{path}.delta",
+                f"expected n_funds_end - n_funds_start = {end - start}, got {delta}",
+            )
+        order.append((-end, -start, not disclosed, sort_id))
+    _check_unique(identifiers, "ownership.securities", "security_id")
+    _check_order(
+        order,
+        sorted(order),
+        "ownership.securities",
+        "ownership.securities must be ordered by n_funds_end descending, then "
+        "n_funds_start descending, then disclosed rows by security_id before counts-only rows",
+    )
+
+
+def _trend(
+    value: object,
+    path: str,
+    *,
+    week_end: date,
+    top10_weight_end: float,
+    turnover: float,
+) -> None:
+    points = _list(value, path)
+    if not 1 <= len(points) <= TREND_WEEKS:
+        _fail(path, f"expected 1 to {TREND_WEEKS} weekly points, got {len(points)}")
+    previous: date | None = None
+    last_weight = 0.0
+    last_turnover = 0.0
+    for index, point in enumerate(points):
+        point_path = f"{path}[{index}]"
+        fields = _mapping(point, point_path)
+        _exact_keys(fields, _TREND_KEYS, point_path)
+        day = _date(fields["week_end"], f"{point_path}.week_end")
+        if previous is not None and day != previous + timedelta(days=7):
+            _fail(
+                f"{point_path}.week_end",
+                f"expected {(previous + timedelta(days=7)).isoformat()} "
+                f"(seven days after the previous point), got {day.isoformat()}",
+            )
+        previous = day
+        last_weight = _number(fields["top10_weight"], f"{point_path}.top10_weight")
+        last_turnover = _number(fields["turnover"], f"{point_path}.turnover", minimum=0.0)
+    if previous != week_end:
+        _fail(
+            f"{path}[-1].week_end",
+            f"expected {week_end.isoformat()} (the digest week_end), got "
+            f"{previous.isoformat() if previous is not None else 'none'}",
+        )
+    if last_weight != top10_weight_end:
+        _fail(
+            f"{path}[-1].top10_weight",
+            f"expected top10_weight_end = {top10_weight_end!r}, got {last_weight!r}",
+        )
+    if last_turnover != turnover:
+        _fail(
+            f"{path}[-1].turnover",
+            f"expected turnover = {turnover!r}, got {last_turnover!r}",
+        )
 
 
 def _overlap_shifts(value: object, tickers: set[str]) -> None:

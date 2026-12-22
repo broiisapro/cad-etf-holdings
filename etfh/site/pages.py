@@ -19,12 +19,13 @@ from etfh.site.format import (
     format_count,
     format_known_by,
     format_percent,
+    format_signed_count,
     format_signed_money,
     format_signed_percent,
     format_week_range,
     iso_timestamp,
 )
-from etfh.site.model import Fund, SecurityChange, WeeklyDigest
+from etfh.site.model import Fund, SecurityChange, TrendPoint, WeeklyDigest
 from etfh.site.style import STYLESHEET
 
 __all__ = ["DISCLAIMER", "DEMO_BANNER", "render_archive", "render_index", "render_week_page"]
@@ -47,6 +48,12 @@ _LEDE = (
     "What moved in tracked Canadian ETF portfolios, from the holdings files each issuer "
     "published. Only funds whose terms allow naming individual securities list them here."
 )
+
+#: Number of weekly points a sparkline's x axis spans (schema v2 ``trend``).
+_SPARK_WEEKS = 8
+_SPARK_WIDTH = 84
+_SPARK_HEIGHT = 24
+_SPARK_PAD = 2
 
 
 def render_index(
@@ -178,6 +185,7 @@ def _week_content(
             '<a href="feed.xml">Atom feed</a></p>'
         )
     parts.extend(_funds_section(digest, week_end))
+    parts.extend(_ownership_section(digest))
     parts.extend(_security_section(digest))
     parts.extend(_overlap_section(digest))
     parts.extend(_quality_section(digest, prefix, week_end))
@@ -186,8 +194,14 @@ def _week_content(
 
 
 def _funds_section(digest: WeeklyDigest, week_end: str) -> list[str]:
+    show_trend = any(fund.trend for fund in digest.funds)
     rows = ["<tbody>"]
     for fund in digest.funds:
+        trend_cells = ""
+        if show_trend:
+            trend_cells = _trend_cell(
+                fund.trend, digest.week_end, fund.ticker, field="top10_weight"
+            ) + _trend_cell(fund.trend, digest.week_end, fund.ticker, field="turnover")
         rows.append(
             "<tr>"
             f'<th scope="row">{_esc(fund.ticker)}</th>'
@@ -199,9 +213,16 @@ def _funds_section(digest: WeeklyDigest, week_end: str) -> list[str]:
             f'<td class="num">{format_percent(fund.turnover)}</td>'
             f'<td class="num">{format_percent(fund.top10_weight_end)}</td>'
             f'<td class="num">{format_signed_money(fund.flow_estimate_sum)}</td>'
+            f"{trend_cells}"
             "</tr>"
         )
     rows.append("</tbody>")
+    trend_headers = (
+        '<th scope="col" class="spark">Top-10 trend</th>'
+        '<th scope="col" class="spark">Turnover trend</th>'
+        if show_trend
+        else ""
+    )
     return [
         '<section id="funds" aria-labelledby="funds-heading">',
         '<h2 id="funds-heading">Funds</h2>',
@@ -219,6 +240,7 @@ def _funds_section(digest: WeeklyDigest, week_end: str) -> list[str]:
         '<th scope="col" class="num">Turnover</th>'
         '<th scope="col" class="num">Top-10 weight (end)</th>'
         '<th scope="col" class="num">Est. flow (CAD)</th>'
+        f"{trend_headers}"
         "</tr>",
         "</thead>",
         *rows,
@@ -228,9 +250,144 @@ def _funds_section(digest: WeeklyDigest, week_end: str) -> list[str]:
         "The estimated flow is \u0394shares \u00d7 NAV summed over the days with share counts, "
         "in CAD; it ignores distributions and in-kind activity, and a dash means no estimate "
         "was possible. \u201cNew in window\u201d funds have no portfolio at the start of the "
-        "week; \u201cno change data\u201d funds have a single snapshot.</p>",
+        "week; \u201cno change data\u201d funds have a single snapshot."
+        + (
+            " The sparklines plot each fund\u2019s top-10 weight and weekly turnover at the "
+            f"week ends of the last {_SPARK_WEEKS} weeks."
+            if show_trend
+            else ""
+        )
+        + "</p>",
         "</section>",
     ]
+
+
+def _trend_cell(
+    points: Sequence[TrendPoint],
+    week_end: date,
+    ticker: str,
+    *,
+    field: str,
+) -> str:
+    if not points:
+        return f'<td class="spark">{EM_DASH}</td>'
+    label = _trend_label(points, ticker, field=field)
+    values = [_trend_value(point, field) for point in points]
+    return f'<td class="spark">{_sparkline(points, values, week_end, label)}</td>'
+
+
+def _trend_value(point: TrendPoint, field: str) -> float:
+    if field == "top10_weight":
+        return point.top10_weight
+    return point.turnover
+
+
+def _trend_label(points: Sequence[TrendPoint], ticker: str, *, field: str) -> str:
+    kind = "Top-10 weight" if field == "top10_weight" else "Turnover"
+    first = format_percent(_trend_value(points[0], field))
+    last = format_percent(_trend_value(points[-1], field))
+    if len(points) == 1:
+        return f"{kind} for {ticker}: {first} (1 week)"
+    return f"{kind} for {ticker} over {len(points)} weeks: {first} to {last}"
+
+
+def _sparkline(
+    points: Sequence[TrendPoint], values: Sequence[float], week_end: date, label: str
+) -> str:
+    step = (_SPARK_WIDTH - 2 * _SPARK_PAD) / (_SPARK_WEEKS - 1)
+    right = _SPARK_WIDTH - _SPARK_PAD
+    inner_height = _SPARK_HEIGHT - 2 * _SPARK_PAD
+    xs = [right + (point.week_end - week_end).days / 7 * step for point in points]
+    low = min(values)
+    high = max(values)
+    if high == low:
+        ys = [_SPARK_HEIGHT / 2 for _ in values]
+    else:
+        ys = [
+            _SPARK_HEIGHT - _SPARK_PAD - (value - low) / (high - low) * inner_height
+            for value in values
+        ]
+    coordinates = list(zip(xs, ys, strict=True))
+    if len(coordinates) == 1:
+        shape = _spark_dot(coordinates[0], radius="1.75")
+    else:
+        points_attr = " ".join(f"{x:.2f},{y:.2f}" for x, y in coordinates)
+        shape = f'<polyline class="spark-line" points="{points_attr}"></polyline>' + _spark_dot(
+            coordinates[-1], radius="1.5"
+        )
+    return (
+        f'<svg class="sparkline" role="img" aria-label="{_esc(label)}" '
+        f'viewBox="0 0 {_SPARK_WIDTH} {_SPARK_HEIGHT}" width="{_SPARK_WIDTH}" '
+        f'height="{_SPARK_HEIGHT}" focusable="false">'
+        f"<title>{_esc(label)}</title>"
+        f"{shape}"
+        "</svg>"
+    )
+
+
+def _spark_dot(point: tuple[float, float], *, radius: str) -> str:
+    return (
+        f'<circle class="spark-dot" cx="{point[0]:.2f}" cy="{point[1]:.2f}" r="{radius}"></circle>'
+    )
+
+
+def _ownership_section(digest: WeeklyDigest) -> list[str]:
+    if digest.ownership is None:
+        return []
+    parts = [
+        '<section id="ownership" aria-labelledby="ownership-heading">',
+        '<h2 id="ownership-heading">Most widely held securities</h2>',
+        '<p class="note">Securities held by the most tracked funds at the end of the week, '
+        "with the change in the number of funds holding them over the week. Each fund is compared "
+        "with its own portfolio at the start of the week, so a newly tracked fund does not count "
+        "as a new holder. Names and identifiers appear only where the terms of every holding "
+        "fund allow it; other securities are shown as counts only.</p>",
+    ]
+    if not digest.ownership:
+        parts.append('<p class="note">No identified securities are held this week.</p>')
+        parts.append("</section>")
+        return parts
+    rows = ["<tbody>"]
+    for entry in digest.ownership:
+        if entry.securities_disclosed and entry.security_name:
+            row_head = f'<th scope="row">{_esc(entry.security_name)}</th>'
+            identifier = _esc(entry.security_id) if entry.security_id else EM_DASH
+        else:
+            row_head = '<th scope="row" class="undisclosed">Undisclosed security</th>'
+            identifier = EM_DASH
+        rows.append(
+            "<tr>"
+            f"{row_head}"
+            f'<td class="id">{identifier}</td>'
+            f'<td class="num">{format_count(entry.n_funds_start)}</td>'
+            f'<td class="num">{format_count(entry.n_funds_end)}</td>'
+            f'<td class="num">{format_signed_count(entry.delta)}</td>'
+            "</tr>"
+        )
+    rows.append("</tbody>")
+    parts.extend(
+        [
+            '<div class="table-wrap" role="region" aria-labelledby="ownership-heading" '
+            'tabindex="0">',
+            '<table id="ownership-securities">',
+            f"<caption>Most widely held securities, week ending {_esc(digest.week_end.isoformat())}"
+            "</caption>",
+            "<thead>",
+            "<tr>"
+            '<th scope="col">Security</th>'
+            '<th scope="col">Identifier</th>'
+            '<th scope="col" class="num">Funds holding (start)</th>'
+            '<th scope="col" class="num">Funds holding (end)</th>'
+            '<th scope="col" class="num">Change</th>'
+            "</tr>",
+            "</thead>",
+            *rows,
+            "</table>",
+            "</div>",
+            "</section>",
+        ]
+    )
+    return parts
 
 
 def _security_section(digest: WeeklyDigest) -> list[str]:

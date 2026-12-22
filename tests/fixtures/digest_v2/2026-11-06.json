@@ -1,0 +1,182 @@
+{
+  "demo": true,
+  "funds": [
+    {
+      "changes": [],
+      "counts": {
+        "adds": 0,
+        "drops": 0,
+        "weight_changes": 0
+      },
+      "flow_days": 0,
+      "flow_estimate_sum": null,
+      "flow_method": "\u0394shares \u00d7 NAV (estimate; ignores distributions and in-kind effects)",
+      "issuer": "realissuer",
+      "name": "Real-like Equity Fund",
+      "portfolio_date_end": "2026-11-06",
+      "portfolio_date_start": "2026-10-30",
+      "securities_disclosed": false,
+      "status": "ok",
+      "ticker": "RLEQ",
+      "top10_weight_end": 0.305,
+      "top10_weight_start": 0.32,
+      "trend": [
+        {
+          "top10_weight": 0.31,
+          "turnover": 0.0,
+          "week_end": "2026-10-23"
+        },
+        {
+          "top10_weight": 0.32,
+          "turnover": 0.02,
+          "week_end": "2026-10-30"
+        },
+        {
+          "top10_weight": 0.305,
+          "turnover": 0.015,
+          "week_end": "2026-11-06"
+        }
+      ],
+      "turnover": 0.015
+    },
+    {
+      "changes": [
+        {
+          "change_type": "add",
+          "delta": 0.012,
+          "security_id": "TKR:XTSE:AA",
+          "security_name": "Arctic Aluminum Corp.",
+          "weight_after": 0.012,
+          "weight_before": 0.0
+        }
+      ],
+      "counts": {
+        "adds": 1,
+        "drops": 0,
+        "weight_changes": 0
+      },
+      "flow_days": 0,
+      "flow_estimate_sum": null,
+      "flow_method": "\u0394shares \u00d7 NAV (estimate; ignores distributions and in-kind effects)",
+      "issuer": "synthetic",
+      "name": "Synthetic Aurora Equity Fund",
+      "portfolio_date_end": "2026-11-06",
+      "portfolio_date_start": "2026-10-30",
+      "securities_disclosed": true,
+      "status": "ok",
+      "ticker": "SYNA",
+      "top10_weight_end": 0.445,
+      "top10_weight_start": 0.43,
+      "trend": [
+        {
+          "top10_weight": 0.4,
+          "turnover": 0.01,
+          "week_end": "2026-09-18"
+        },
+        {
+          "top10_weight": 0.41,
+          "turnover": 0.02,
+          "week_end": "2026-09-25"
+        },
+        {
+          "top10_weight": 0.405,
+          "turnover": 0.015,
+          "week_end": "2026-10-02"
+        },
+        {
+          "top10_weight": 0.42,
+          "turnover": 0.03,
+          "week_end": "2026-10-09"
+        },
+        {
+          "top10_weight": 0.43,
+          "turnover": 0.012,
+          "week_end": "2026-10-16"
+        },
+        {
+          "top10_weight": 0.425,
+          "turnover": 0.008,
+          "week_end": "2026-10-23"
+        },
+        {
+          "top10_weight": 0.43,
+          "turnover": 0.031,
+          "week_end": "2026-10-30"
+        },
+        {
+          "top10_weight": 0.445,
+          "turnover": 0.027,
+          "week_end": "2026-11-06"
+        }
+      ],
+      "turnover": 0.027
+    },
+    {
+      "changes": [],
+      "counts": {
+        "adds": 0,
+        "drops": 0,
+        "weight_changes": 0
+      },
+      "flow_days": 0,
+      "flow_estimate_sum": null,
+      "flow_method": "\u0394shares \u00d7 NAV (estimate; ignores distributions and in-kind effects)",
+      "issuer": "synthetic",
+      "name": "Synthetic Borealis Equity Fund",
+      "portfolio_date_end": "2026-11-06",
+      "portfolio_date_start": "2026-10-30",
+      "securities_disclosed": true,
+      "status": "ok",
+      "ticker": "SYNB",
+      "top10_weight_end": 0.52,
+      "top10_weight_start": 0.52,
+      "trend": [
+        {
+          "top10_weight": 0.52,
+          "turnover": 0.0,
+          "week_end": "2026-11-06"
+        }
+      ],
+      "turnover": 0.0
+    }
+  ],
+  "known_by": "2026-11-07T05:00:00+00:00",
+  "overlap_shifts": [],
+  "ownership": {
+    "securities": [
+      {
+        "delta": 0,
+        "n_funds_end": 2,
+        "n_funds_start": 2,
+        "securities_disclosed": false,
+        "security_id": null,
+        "security_name": null
+      },
+      {
+        "delta": 1,
+        "n_funds_end": 2,
+        "n_funds_start": 1,
+        "securities_disclosed": true,
+        "security_id": "TKR:XTSE:AA",
+        "security_name": "Arctic Aluminum Corp."
+      },
+      {
+        "delta": -1,
+        "n_funds_end": 1,
+        "n_funds_start": 2,
+        "securities_disclosed": true,
+        "security_id": "TKR:XTSE:CC",
+        "security_name": "Cascade Copper Ltd."
+      }
+    ]
+  },
+  "public": true,
+  "quality": {
+    "files_excluded": 0,
+    "files_included": 12,
+    "funds_without_data": []
+  },
+  "schema_version": 2,
+  "week_end": "2026-11-06",
+  "week_start": "2026-10-30"
+}

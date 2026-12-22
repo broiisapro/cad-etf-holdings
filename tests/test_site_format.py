@@ -138,7 +138,7 @@ def test_keeps_nulls_and_parses_overlap() -> None:
     assert digest.overlap_shifts[0].delta == pytest.approx(0.0127)
 
 
-@pytest.mark.parametrize("version", [2, 0, True, "1", None])
+@pytest.mark.parametrize("version", [3, 0, True, "1", None])
 def test_rejects_wrong_schema_version(version: object) -> None:
     document = copy.deepcopy(demo_document())
     document["schema_version"] = version

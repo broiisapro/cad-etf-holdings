@@ -3,9 +3,10 @@
 ``render_site`` turns one or more digest documents into a self-contained
 directory that GitHub Pages can serve as-is:
 
-- ``index.html`` — the latest week, with the changes table, per-fund security
-  changes (only where the fund discloses them), overlap shifts and the
-  data-quality line;
+- ``index.html`` — the latest week, with the changes table (and, from
+  ``schema_version`` 2, per-fund trend sparklines and the most widely held
+  securities), per-fund security changes (only where the fund discloses them),
+  overlap shifts and the data-quality line;
 - ``weeks/<week_end>.html`` — one page per week with older/newer links;
 - ``archive.html`` — every week, newest first;
 - ``data/<week_end>.json`` — the source document, ``sort_keys=True, indent=2``;
@@ -45,8 +46,8 @@ def render_site(
 ) -> list[Path]:
     """Render ``digests`` into ``out_dir`` and return the written paths, sorted.
 
-    Only ``schema_version == 1`` documents are accepted; a malformed document
-    raises ``ValueError`` naming the digest and field. ``base_url`` is the
+    ``schema_version`` 1 and 2 documents are accepted and may be mixed; a
+    malformed document raises ``ValueError`` naming the digest and field. ``base_url`` is the
     public root of the site (with or without a trailing slash) and is used for
     canonical links and Atom ids; when omitted, pages use relative links only
     and feed ids fall back to ``urn:etfh:week:<date>``.
@@ -121,26 +122,35 @@ def render_site(
 
 
 def _sanitise(document: Mapping[str, Any]) -> dict[str, Any]:
-    """The document as it may be published: no security lines for closed funds.
+    """The document as it may be published: nothing hidden by the policy.
 
-    For a document that follows the contract this changes nothing (such funds
-    already carry an empty ``changes`` list). It exists so that a caller who
-    supplies changes for a fund whose ``securities_disclosed`` is false cannot
-    publish them through the site's JSON export either (D79).
+    For a document that follows the contract this changes nothing (closed funds
+    already carry an empty ``changes`` list, and counts-only ownership rows
+    carry no identifier or name). It exists so that a caller who supplies either
+    anyway cannot publish them through the site's JSON export (D79).
     """
     sanitised = dict(document)
     funds = document.get("funds")
     if isinstance(funds, list):
-        cleaned: list[Any] = []
-        for fund in funds:
-            if isinstance(fund, Mapping) and fund.get("securities_disclosed") is False:
-                entry = dict(fund)
-                entry["changes"] = []
-                cleaned.append(entry)
-            else:
-                cleaned.append(fund)
-        sanitised["funds"] = cleaned
+        sanitised["funds"] = [_without_changes(fund) for fund in funds]
+    ownership = document.get("ownership")
+    if isinstance(ownership, Mapping) and isinstance(ownership.get("securities"), list):
+        entry = dict(ownership)
+        entry["securities"] = [_without_identity(row) for row in ownership["securities"]]
+        sanitised["ownership"] = entry
     return sanitised
+
+
+def _without_changes(fund: Any) -> Any:
+    if isinstance(fund, Mapping) and fund.get("securities_disclosed") is False:
+        return {**fund, "changes": []}
+    return fund
+
+
+def _without_identity(row: Any) -> Any:
+    if isinstance(row, Mapping) and row.get("securities_disclosed") is False:
+        return {**row, "security_id": None, "security_name": None}
+    return row
 
 
 def _normalise_base_url(value: str | None) -> str | None:
