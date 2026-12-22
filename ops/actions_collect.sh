@@ -9,9 +9,13 @@
 #                  committed and pushed there, never to this repository (D77).
 #   DATE           YYYY-MM-DD; defaults to today in America/Toronto.
 #
-# Collects holdings and daily fund metrics, verifies the raw store, pushes the
-# new files, then rebuilds the dataset from that store and reports QA. The push
-# happens before the build so a QA failure never loses collected files. The QA
+# Order: daily holdings and fund metrics, verify, push; quarterly disclosures
+# that are due within a time budget (ops/collect_budget.sh), verify, push; then
+# rebuild the dataset from that store and report QA. The first push happens
+# before the quarterly pass and both before the build, so neither a timeout nor
+# a QA failure loses collected files. <DATA_CHECKOUT>/.etfh/quarterly_checks.json
+# holds the last check date of every quarterly fund and is committed with the
+# raw files, so it survives between runs. The QA
 # markdown report is appended to $GITHUB_STEP_SUMMARY when the runner sets it;
 # derived aggregates go to $RUNNER_TEMP/aggregates for the workflow artifact.
 #
@@ -77,32 +81,72 @@ BUILD_DIR="$RUNNER_TEMP/build"
 AGGREGATES_DIR="$RUNNER_TEMP/aggregates"
 mkdir -p "$BUILD_DIR" "$AGGREGATES_DIR"
 RAW="$DATA/raw"
+CHECK_LOG=".etfh/quarterly_checks.json"
+. "$REPO/ops/collect_budget.sh"
+
+# Commit and push what the pass before it collected (FR-2.3). Nothing to commit
+# is fine (a re-run, or a day the issuers have not published yet). The data
+# checkout may be a detached HEAD (actions/checkout of a second repository), so
+# the push names the branch explicitly and falls back to the data repository's
+# default. The quarterly check log goes with the raw files so the next runner
+# knows what was already checked.
+push_raw() {
+    local label="$1" branch
+    if [ ! -d "$RAW" ]; then
+        echo "etfh: no raw directory under $DATA; nothing to commit"
+        return 0
+    fi
+    git -C "$DATA" add -- raw
+    if [ -f "$DATA/$CHECK_LOG" ]; then
+        git -C "$DATA" add -- "$CHECK_LOG"
+    fi
+    if git -C "$DATA" diff --cached --quiet; then
+        echo "etfh: no new raw files for $DATE ($label)"
+        return 0
+    fi
+    git -C "$DATA" -c user.name="$ETFH_GIT_NAME" -c user.email="$ETFH_GIT_EMAIL" \
+        commit -q -m "data: $label $DATE"
+    branch="$(git -C "$DATA" rev-parse --abbrev-ref HEAD)"
+    if [ "$branch" = "HEAD" ]; then
+        branch="main"
+    fi
+    git -C "$DATA" push origin "HEAD:$branch"
+    echo "etfh: pushed raw files for $DATE ($label) to $branch"
+}
+
+# A collector that crashes must not cost the files already on disk: note it,
+# push what verifies, and turn the run red at the end.
+COLLECT_FAILED=""
+note_failure() {
+    echo "etfh: warning: $1 exited $2; continuing with what was collected" >&2
+    COLLECT_FAILED="$COLLECT_FAILED $1"
+}
 
 echo "etfh: collect start $DATE data=$DATA $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-uv run etfh collect --date "$DATE" --raw "$RAW"
-uv run etfh collect-aum --date "$DATE" --raw "$RAW"
+DAILY_LOG="$RUNNER_TEMP/collect-daily.log"
+uv run etfh collect --kind daily --max-minutes "$DAILY_MAX_MINUTES" --date "$DATE" --raw "$RAW" |
+    tee "$DAILY_LOG" || note_failure "collect-daily" "$?"
+# A daily file that was not fetched today is gone tomorrow, so a daily pass
+# that ran out of time is a failure to report, unlike the quarterly one.
+if grep -q '^stopped: time budget' "$DAILY_LOG"; then
+    note_failure "collect-daily" "early (time budget)"
+fi
+uv run etfh collect-aum --date "$DATE" --raw "$RAW" || note_failure "collect-aum" "$?"
 uv run python -m etfh.rawcheck verify "$RAW"
+push_raw "collect"
 
-# FR-2.3: commit and push before the build and QA. Nothing to commit is fine
-# (a re-run, or a day the issuers have not published yet). The data checkout
-# may be a detached HEAD (actions/checkout of a second repository), so the push
-# names the branch explicitly and falls back to the data repository's default.
-if [ -d "$RAW" ]; then
-    git -C "$DATA" add -- raw
-    if git -C "$DATA" diff --cached --quiet; then
-        echo "etfh: no new raw files for $DATE"
-    else
-        git -C "$DATA" -c user.name="$ETFH_GIT_NAME" -c user.email="$ETFH_GIT_EMAIL" \
-            commit -m "data: collect $DATE"
-        BRANCH="$(git -C "$DATA" rev-parse --abbrev-ref HEAD)"
-        if [ "$BRANCH" = "HEAD" ]; then
-            BRANCH="main"
-        fi
-        git -C "$DATA" push origin "HEAD:$BRANCH"
-        echo "etfh: pushed raw files for $DATE to $BRANCH"
-    fi
+# The quarterly pass is the slow, resumable part, so it runs only after the
+# daily files are safe, and only for the time that is left (bash counts SECONDS
+# from the start of this script).
+QUARTERLY_MINUTES="$(quarterly_minutes "$SECONDS")"
+if [ "$QUARTERLY_MINUTES" -gt 0 ]; then
+    echo "etfh: quarterly pass start, budget $QUARTERLY_MINUTES min, $((SECONDS / 60)) min elapsed"
+    uv run etfh collect --kind quarterly --max-minutes "$QUARTERLY_MINUTES" \
+        --date "$DATE" --raw "$RAW" || note_failure "collect-quarterly" "$?"
+    uv run python -m etfh.rawcheck verify "$RAW"
+    push_raw "collect quarterly"
 else
-    echo "etfh: no raw directory under $DATA; nothing to commit"
+    echo "etfh: quarterly pass skipped: $((SECONDS / 60)) min already elapsed"
 fi
 
 uv run etfh build --raw "$RAW" --out "$BUILD_DIR"
@@ -136,5 +180,9 @@ if [ "$QA_STATUS" -ne 0 ]; then
     echo "::error::etfh qa exited $QA_STATUS: $QA_REASON; see the job summary for the publish-safe QA report"
 fi
 
-echo "etfh: collect done $DATE qa_exit=$QA_STATUS"
+echo "etfh: collect done $DATE qa_exit=$QA_STATUS elapsed=$((SECONDS / 60))min"
+if [ -n "$COLLECT_FAILED" ] && [ "$QA_STATUS" -eq 0 ]; then
+    echo "::error::collection step(s) failed:$COLLECT_FAILED; the files collected before that were pushed"
+    exit 1
+fi
 exit "$QA_STATUS"

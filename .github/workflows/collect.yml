@@ -85,8 +85,9 @@ jobs:
 
       - name: Collect, verify, push and rebuild
         # ops/actions_collect.sh commits the new raw files with the human's
-        # identity through `git -c` (D81) and pushes them before the build, so
-        # a QA failure never loses collected files.
+        # identity through `git -c` (D81). It pushes the daily files before the
+        # time-boxed quarterly pass and everything before the build, so neither
+        # a timeout nor a QA failure loses collected files.
         env:
           COLLECT_DATE: ${{ inputs.date }}
           ETFH_USER_AGENT: ${{ vars.ETFH_USER_AGENT }}
@@ -108,7 +109,8 @@ jobs:
 
       - name: Open or update the failure alert
         # Issues write is granted to this job only for the alert bookkeeping.
-        if: failure()
+        # A job that hits timeout-minutes is cancelled, not failed.
+        if: failure() || cancelled()
         env:
           GITHUB_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
