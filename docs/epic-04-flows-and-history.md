@@ -128,14 +128,14 @@ missing.
 ### Scheduled collection (FR-2.3, D69/D76/D77)
 
 `.github/workflows/collect.yml` is the production schedule from the public ship
-on; it ships **disabled** so nothing collects until a repository variable turns
-it on.
+on. It shipped disabled and was switched on at the public ship. Phase 4 changed
+its pass order, budgets and alerting; see [Epic 8](epic-08-phase-4.md).
 
 - **Trigger.** Weekdays at 23:17 UTC (19:17 EDT / 18:17 EST, after the Toronto
   evening publication), plus `workflow_dispatch` with an optional `date` input
   (empty means today in America/Toronto). Concurrency group `collect` with
-  `cancel-in-progress: false`, a 45-minute timeout and read-only `contents`
-  permission.
+  `cancel-in-progress: false`, a 45-minute timeout, read-only `contents` and,
+  for the alert steps only, `issues: write`.
 - **Switch.** The whole job is skipped unless
   `vars.ETFH_ACTIONS_COLLECT == 'true'`. Before any checkout or fetch a
   configuration step fails with a names-only `::error::` when
@@ -147,14 +147,17 @@ it on.
   `data/` with an SSH deploy key. That repository tracks `raw/` in the same
   layout as the local store; it is private and nothing raw appears in the
   public repository, its logs, its job summaries or its artifacts (D77).
-- **The pass.** `ops/actions_collect.sh DATA_CHECKOUT [DATE]` runs
-  `etfh collect`, `etfh collect-aum`, `python -m etfh.rawcheck verify`, then
-  stages `raw/`, commits with the human's identity passed through `git -c`
+- **The pass.** `ops/actions_collect.sh DATA_CHECKOUT [DATE]` runs `etfh collect
+  --kind daily`, `etfh collect-aum`, `python -m etfh.rawcheck verify` and a
+  push, then the due quarterly disclosures (`collect --kind quarterly` within a
+  time budget), verify and a second push. Each push stages `raw/` and the
+  quarterly check log, commits with the human's identity passed through `git -c`
   (`ETFH_GIT_NAME`/`ETFH_GIT_EMAIL`, D81; no `git config` is run) and pushes
-  `HEAD:<branch>`. Only after the push does it build from the data checkout
-  into `$RUNNER_TEMP/build`, append `etfh qa --format markdown` to the job
-  summary (counts and check names only, interfaces §1), export derived
-  aggregates with `--asof` the collection date, and exit with QA's status.
+  `HEAD:<branch>`. Only after the pushes does it report source health, build
+  from the data checkout into `$RUNNER_TEMP/build`, append `etfh qa --format
+  markdown` to the job summary (counts and check names only, interfaces §1),
+  export derived aggregates with `--asof` the collection date, and exit with
+  QA's status.
 - **Failure handling.** A failed collection, verify, build or push exits
   non-zero. Because the push precedes the build, a QA exit 3 or a build error
   still leaves the day's raw files on the data repository's branch — collected
@@ -170,6 +173,9 @@ it on.
   `ETFH_GIT_EMAIL` variables and the `ETFH_DATA_DEPLOY_KEY` secret;
   `ETFH_DATA_REPO` and `OPENFIGI_API_KEY` are optional. Until then the launchd
   guard remains the schedule.
+- **Consumer mode (Phase 4).** Instead of removing the job, the Mac can switch
+  it to `ops/install_launchd.sh --mode sync DATA_CHECKOUT`, which only pulls,
+  verifies and rebuilds.
 - **Retiring the launchd job.** Keep `ops/install_launchd.sh`'s job installed
   until **two consecutive scheduled runs are green**. Then unload the
   LaunchAgent (`launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.etfh.collect.plist`
@@ -188,7 +194,8 @@ it on.
 | `etfh qa --db PATH [--asof D] [--max-unmatched-share X]` | QA report, now including fund metrics and an as-of weight view |
 | `etfh verify-raw --raw DIR` · `etfh sync-raw --from SRC --to DST` | Raw-store integrity and a verified copy for the data repository |
 
-`ops/run_collect.sh` now runs `collect → collect-aum → build → qa`, and
+`ops/run_collect.sh` runs `collect --kind daily → collect-aum → collect --kind
+quarterly → sources --health → build → qa`, and
 `ops/collect_guard.sh` is the sleep-proof daily trigger (D64): launchd polls it
 every 30 minutes and at login, it collects at most once per local day after
 18:00 (or immediately after a missed day), and it stamps the day only when at
@@ -268,11 +275,10 @@ All names match the merged code.
 
 ## Deviations from the plan
 
-- **FR-2.3 ships as code with every switch off.** The workflow, the pass script
-  and the seeding script are merged and tested offline, but the data repository,
-  deploy key and variables are human setup after the release (D76/D77), so no
-  scheduled run has happened. The local launchd guard remains the production
-  schedule until two Actions runs are green.
+- **FR-2.3 shipped as code with every switch off** (D76). The data repository,
+  deploy key and variables were set up by the maintainer after the release. The
+  local launchd guard keeps running until two scheduled Actions runs are green
+  (see [Epic 8](epic-08-phase-4.md) for the current state).
 - **The collection pass pushes before it builds.** A QA failure after a
   successful push exits non-zero but leaves the day's raw files on the data
   repository; the alternative (build first) could lose collected files to a
@@ -399,10 +405,6 @@ output still shows the method. The synthetic end-to-end test
 - **No metrics for Vanguard or Global X.** Their product pages have no static
   source and were marked unsupported under D65 rather than worked around with a
   browser.
-- **FR-2.3 runs nowhere yet.** The workflow and scripts are merged but ship
-  disabled (D76); the data repository, deploy key and variables are human setup.
-  Nothing on GitHub Actions has collected a real file, so the first two green
-  scheduled runs are still ahead, and so is the `epic-04-complete` tag.
 - **The two schedules can overlap by design during the switch.** The launchd
   guard and the Actions workflow are independent; retire the laptop job only
   after two green Actions runs, as described above.
