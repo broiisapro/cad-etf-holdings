@@ -2,8 +2,14 @@
 
 Commands:
 
-- ``collect --date YYYY-MM-DD|today --raw DIR [--config DIR]`` logs exactly one
-  line per fund/source pair and never contacts a source the terms gate refuses.
+- ``collect --date YYYY-MM-DD|today --raw DIR [--config DIR]
+  [--kind daily|quarterly|all] [--max-minutes N]`` logs one line per
+  fund/source pair and never contacts a source the terms gate refuses. A
+  quarterly source is contacted only when its disclosure is due
+  (:mod:`etfh.quarterly`), least recently checked first; the last-check dates
+  live in ``<raw>/../.etfh/quarterly_checks.json``. When ``--max-minutes`` is
+  used up the command stops before the next fund, prints how many are left and
+  exits 0.
 - ``collect-aum --date YYYY-MM-DD|today --raw DIR [--config DIR]`` collects fund
   metrics (NAV per unit, shares outstanding, AUM) from ``fund_metrics`` sources
   only, through the same terms gate; ``purpose_metrics`` is derived from the
@@ -77,7 +83,8 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Callable, Mapping
+import time
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -85,6 +92,7 @@ from typing import Annotated, Literal
 from zoneinfo import ZoneInfo
 
 import duckdb
+import httpx
 import polars as pl
 import typer
 
@@ -103,7 +111,7 @@ from etfh.events import large_additions
 from etfh.eventstudy import EventStudyResult, run_event_study, write_outputs
 from etfh.export import export_aggregates
 from etfh.flowcheck import flow_checks as compute_flow_checks
-from etfh.http import PoliteClient
+from etfh.http import HTTPRetryError, PoliteClient, RobotsDisallowedError
 from etfh.ownership import AmbiguousSecurityError, SecurityNotFoundError, resolve_security
 from etfh.ownership import owners as compute_owners
 from etfh.ownership import ownership_history as compute_ownership_history
@@ -118,8 +126,16 @@ from etfh.prices import (
     cached_figi_resolver,
     symbol_for,
 )
+from etfh.quarterly import CheckLog, check_log_path, not_due_reason
 from etfh.rawcheck import sync_raw_store, verify_raw_store
-from etfh.registry import Fund, Source, TermsNotAllowedError, load_funds, load_sources
+from etfh.registry import (
+    Fund,
+    Source,
+    TermsNotAllowedError,
+    is_collectable,
+    load_funds,
+    load_sources,
+)
 from etfh.secmaster.openfigi import FigiLookup
 from etfh.secmaster.overrides import load_overrides
 from etfh.secmaster.review import append_overrides, approve
@@ -128,7 +144,7 @@ from etfh.spotcheck import spotcheck as run_spotcheck
 from etfh.storage import RawStore
 from etfh.trends import fund_trends as compute_fund_trends
 from etfh.trends import pair_trends as compute_pair_trends
-from etfh.types import Decision, SourceKind
+from etfh.types import Decision, RawFile, SourceKind
 
 __all__ = ["app"]
 
@@ -142,6 +158,9 @@ _FLOW_METHOD = "Δshares × NAV (estimate; ignores distributions and in-kind eff
 # (interfaces-06 §1: purpose_metrics parses purpose_daily raw files).
 _DERIVED_METRICS = {"purpose_metrics": "purpose_daily"}
 _QA_FORMATS = ("text", "markdown", "json")
+_COLLECT_KINDS = ("daily", "quarterly", "all")
+# Failures that say nothing about what the issuer has published.
+_NO_ANSWER = (RobotsDisallowedError, HTTPRetryError, httpx.HTTPError)
 
 _NAME_PROPOSAL_SCHEMA = {
     "normalized_name": pl.String,
@@ -189,22 +208,33 @@ def collect(
     ] = "today",
     raw: Annotated[Path, typer.Option("--raw", help="raw store directory")] = Path("raw"),
     config: Annotated[Path, typer.Option("--config", help="config directory")] = Path("config"),
+    kind: Annotated[
+        str,
+        typer.Option("--kind", help="daily holdings, quarterly disclosures that are due, or all"),
+    ] = "all",
+    max_minutes: Annotated[
+        float | None,
+        typer.Option("--max-minutes", min=0, help="stop before the next fund after N minutes"),
+    ] = None,
 ) -> None:
-    """Collect raw holdings files from sources whose terms allow collection."""
+    """Collect raw holdings files from sources whose terms allow collection.
+
+    Daily holdings come first, then the quarterly disclosures that are due.
+    """
+    if kind not in _COLLECT_KINDS:
+        raise typer.BadParameter(
+            f"expected one of {', '.join(_COLLECT_KINDS)}, got {kind!r}", param_hint="--kind"
+        )
     day = _parse_date(date_value, "--date")
+    budget = _TimeBudget(max_minutes)
     sources = load_sources(config / "sources.yaml")
-    funds = load_funds(config / "funds.csv", sources)
+    funds = sorted(load_funds(config / "funds.csv", sources), key=lambda fund: fund.ticker)
     store = RawStore(raw)
     with PoliteClient() as client:
-        for fund in sorted(funds, key=lambda fund: fund.ticker):
-            for source_id in fund.source_ids:
-                source = sources.get(source_id)
-                # Fund metrics are collected by ``collect-aum`` (D66); the
-                # holdings pass must not touch them, exactly as the metrics
-                # pass ignores holdings sources.
-                if source is not None and _is_metrics_source(source):
-                    continue
-                _collect_pair(fund, source_id, sources, day, client, store)
+        if kind in ("daily", "all"):
+            _collect_daily(funds, sources, day, client, store, budget)
+        if kind in ("quarterly", "all"):
+            _collect_quarterly(funds, sources, day, client, store, budget)
 
 
 @app.command("collect-aum")
@@ -1446,6 +1476,114 @@ def review_approve(
 app.add_typer(review_app, name="review")
 
 
+class _TimeBudget:
+    """The ``--max-minutes`` budget of one command, started when it is created."""
+
+    def __init__(self, max_minutes: float | None) -> None:
+        self.max_minutes = max_minutes
+        self._start = time.monotonic()
+
+    def used_up(self) -> bool:
+        if self.max_minutes is None:
+            return False
+        return time.monotonic() - self._start >= self.max_minutes * 60
+
+    def stop_line(self, left: int, what: str) -> str:
+        return f"stopped: time budget of {self.max_minutes:g} min used up; {left} {what} left"
+
+
+def _collect_daily(
+    funds: Sequence[Fund],
+    sources: Mapping[str, Source],
+    day: date,
+    client: PoliteClient,
+    store: RawStore,
+    budget: _TimeBudget,
+) -> None:
+    """Collect every source that is neither quarterly nor fund metrics.
+
+    Fund metrics are collected by ``collect-aum`` (D66); the holdings pass must
+    not touch them, exactly as the metrics pass ignores holdings sources.
+    """
+    pending: list[tuple[Fund, list[str]]] = []
+    for fund in funds:
+        source_ids = [
+            source_id
+            for source_id in fund.source_ids
+            if (source := sources.get(source_id)) is None
+            or not (_is_metrics_source(source) or _is_quarterly_source(source))
+        ]
+        if source_ids:
+            pending.append((fund, source_ids))
+    for index, (fund, source_ids) in enumerate(pending):
+        if budget.used_up():
+            left = sum(
+                any(
+                    source_id in sources
+                    and is_collectable(sources[source_id])
+                    and sources[source_id].kind is not SourceKind.synthetic
+                    for source_id in remaining
+                )
+                for _, remaining in pending[index:]
+            )
+            typer.echo(budget.stop_line(left, "daily fund(s)"))
+            return
+        for source_id in source_ids:
+            _collect_pair(fund, source_id, sources, day, client, store)
+
+
+def _collect_quarterly(
+    funds: Sequence[Fund],
+    sources: Mapping[str, Source],
+    day: date,
+    client: PoliteClient,
+    store: RawStore,
+    budget: _TimeBudget,
+) -> None:
+    """Collect the quarterly disclosures that are due, least recently checked first."""
+    pairs = [
+        (fund, source_id)
+        for fund in funds
+        for source_id in fund.source_ids
+        if source_id in sources
+        and _is_quarterly_source(sources[source_id])
+        and _gate_source(source_id, fund.ticker, sources[source_id])
+    ]
+    if not pairs:
+        return
+    stored: dict[tuple[str, str], list[RawFile]] = {}
+    for raw_file in store.iter_raw():
+        stored.setdefault((raw_file.source_id, raw_file.fund_ticker), []).append(raw_file)
+    log = CheckLog(check_log_path(store.root))
+    due: list[tuple[Fund, str]] = []
+    for fund, source_id in pairs:
+        reason = not_due_reason(
+            stored.get((source_id, fund.ticker), []), log.get(source_id, fund.ticker), day
+        )
+        if reason is None:
+            due.append((fund, source_id))
+        else:
+            typer.echo(f"skipped: not due source={source_id} fund={fund.ticker} ({reason})")
+    due.sort(key=lambda pair: log.queue_key(pair[1], pair[0].ticker))
+
+    answered = unanswered = 0
+    for fund, source_id in due:
+        if budget.used_up():
+            left = len(due) - answered - unanswered
+            typer.echo(budget.stop_line(left, "quarterly fund(s)"))
+            break
+        if _collect_pair(fund, source_id, sources, day, client, store):
+            answered += 1
+            log.record(source_id, fund.ticker, day, answered=True)
+        else:
+            unanswered += 1
+            log.record(source_id, fund.ticker, day, answered=False)
+    typer.echo(
+        f"quarterly: {answered} checked, {unanswered} unanswered, "
+        f"{len(due) - answered - unanswered} left, {len(pairs) - len(due)} not due"
+    )
+
+
 def _collect_pair(
     fund: Fund,
     source_id: str,
@@ -1453,29 +1591,39 @@ def _collect_pair(
     day: date,
     client: PoliteClient,
     store: RawStore,
-) -> None:
+) -> bool:
+    """Collect one fund/source pair and log its line.
+
+    Returns True when the issuer answered, whatever the answer was, and False
+    when the pair was refused or the request got no usable answer (robots.txt,
+    rate limit, network). One failing pair never stops the others.
+    """
     source = sources.get(source_id)
     if not _gate_source(source_id, fund.ticker, source):
-        return
+        return False
     assert source is not None  # narrowed by _gate_source
     collector = collector_for(source)
     if collector is None:
         typer.echo(f"error source={source_id} fund={fund.ticker}: no collector registered")
-        return
+        return False
     try:
         files = collector.fetch(fund, day, client, store)
     except CollectError as error:
         typer.echo(f"error source={source_id} fund={fund.ticker}: {error.reason}")
-        return
+        return not isinstance(error.__cause__, _NO_ANSWER)
+    except httpx.HTTPError as error:
+        typer.echo(f"error source={source_id} fund={fund.ticker}: {type(error).__name__}: {error}")
+        return False
     except TermsNotAllowedError as error:
         typer.echo(f"skipped: terms source={source_id} fund={fund.ticker} ({error})")
-        return
+        return False
     if not files:
         typer.echo(f"unchanged source={source_id} fund={fund.ticker}")
     elif len(files) == 1:
         typer.echo(f"fetched source={source_id} fund={fund.ticker} {files[0].path}")
     else:
         typer.echo(f"fetched source={source_id} fund={fund.ticker} {len(files)} files")
+    return True
 
 
 def _gate_source(source_id: str, fund_ticker: str, source: Source | None) -> bool:
@@ -1506,6 +1654,11 @@ def _gate_source(source_id: str, fund_ticker: str, source: Source | None) -> boo
 def _is_metrics_source(source: Source) -> bool:
     """True for ``SourceKind.fund_metrics`` (D66)."""
     return source.kind is SourceKind.fund_metrics
+
+
+def _is_quarterly_source(source: Source) -> bool:
+    """True for ``SourceKind.quarterly_disclosure``: polled only when due."""
+    return source.kind is SourceKind.quarterly_disclosure
 
 
 def _synthetic_latest_asof(con: duckdb.DuckDBPyConnection) -> date | None:

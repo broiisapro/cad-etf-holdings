@@ -61,7 +61,8 @@ jobs:
 
       - name: Open or update the failure alert
         # Issues write is granted to this job only for the alert bookkeeping.
-        if: failure()
+        # A job that hits timeout-minutes is cancelled, not failed.
+        if: failure() || cancelled()
         env:
           GITHUB_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

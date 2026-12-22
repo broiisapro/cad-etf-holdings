@@ -99,6 +99,7 @@ def _sandbox(tmp_path: Path) -> Sandbox:
     bin_dir.mkdir()
     for name in (
         "run_collect.sh",
+        "collect_budget.sh",
         "collect_guard.sh",
         "install_launchd.sh",
         "sync_from_data_repo.sh",
@@ -259,6 +260,7 @@ def test_plist_documents_placeholders_and_hardcodes_no_paths() -> None:
 def test_scripts_pass_bash_syntax_check() -> None:
     for name in (
         "run_collect.sh",
+        "collect_budget.sh",
         "collect_guard.sh",
         "install_launchd.sh",
         "sync_from_data_repo.sh",
@@ -279,12 +281,29 @@ def test_guard_script_is_executable() -> None:
 def test_run_collect_script_calls_collect_metrics_build_and_qa() -> None:
     text = (OPS_DIR / "run_collect.sh").read_text(encoding="utf-8")
     assert "set -euo pipefail" in text
-    assert 'uv run etfh collect --date today --raw "$REPO/raw"' in text
+    assert '. "$REPO/ops/collect_budget.sh"' in text
+    assert "uv run etfh collect --kind daily --max-minutes" in text
+    assert "uv run etfh collect --kind quarterly --max-minutes" in text
     assert 'uv run etfh collect-aum --date today --raw "$REPO/raw"' in text
     assert 'BUILD_ARGS=(--raw "$REPO/raw" --out "$REPO/build")' in text
     assert 'uv run etfh build "${BUILD_ARGS[@]}"' in text
     assert 'uv run etfh qa --db "$REPO/build/etfh.duckdb"' in text
     assert 'REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"' in text
+
+
+@pytest.mark.parametrize(
+    ("elapsed_minutes", "budget"),
+    [(0, 27), (17, 10), (22, 5), (26, 5), (32, 5), (33, 0), (44, 0)],
+)
+def test_quarterly_budget_follows_the_daily_pass(elapsed_minutes: int, budget: int) -> None:
+    script = OPS_DIR / "collect_budget.sh"
+    result = subprocess.run(
+        [str(BASH), "-c", f'. "{script}"; quarterly_minutes {elapsed_minutes * 60}'],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == str(budget)
 
 
 def test_run_collect_loads_dotenv_and_requires_a_user_agent() -> None:
@@ -347,7 +366,7 @@ def test_run_collect_finds_uv_in_the_user_local_bin(tmp_path: Path) -> None:
     result = _run_collect(sandbox, path="/usr/bin:/bin", uv_dirs=None)
     assert result.returncode == 0, result.stderr
     assert sandbox.etfh_log.read_text(encoding="utf-8").splitlines()[0] == (
-        f"collect --date today --raw {sandbox.repo}/raw"
+        f"collect --kind daily --max-minutes 25 --date today --raw {sandbox.repo}/raw"
     )
     assert f"path={local_bin}:" in sandbox.env_log.read_text(encoding="utf-8")
 
@@ -362,8 +381,9 @@ def test_run_collect_loads_env_and_runs_collect_metrics_build_qa(tmp_path: Path)
     assert result.returncode == 0, result.stderr
     assert "super-secret-value" not in result.stdout + result.stderr
     assert sandbox.etfh_log.read_text(encoding="utf-8").splitlines() == [
-        f"collect --date today --raw {sandbox.repo}/raw",
+        f"collect --kind daily --max-minutes 25 --date today --raw {sandbox.repo}/raw",
         f"collect-aum --date today --raw {sandbox.repo}/raw",
+        f"collect --kind quarterly --max-minutes 27 --date today --raw {sandbox.repo}/raw",
         f"build --raw {sandbox.repo}/raw --out {sandbox.repo}/build",
         f"qa --db {sandbox.repo}/build/etfh.duckdb",
     ]
@@ -397,7 +417,7 @@ def test_run_collect_passes_openfigi_when_the_env_asks_for_it(tmp_path: Path) ->
     )
     result = _run_collect(sandbox)
     assert result.returncode == 0, result.stderr
-    assert sandbox.etfh_log.read_text(encoding="utf-8").splitlines()[2] == (
+    assert sandbox.etfh_log.read_text(encoding="utf-8").splitlines()[3] == (
         f"build --raw {sandbox.repo}/raw --out {sandbox.repo}/build --openfigi"
     )
 
@@ -518,7 +538,7 @@ def test_guard_collects_after_1800_and_stamps_the_day(tmp_path: Path) -> None:
 
     assert result.returncode == 0, result.stderr
     assert sandbox.etfh_log.read_text(encoding="utf-8").splitlines()[0] == (
-        f"collect --date today --raw {sandbox.repo}/raw"
+        f"collect --kind daily --max-minutes 25 --date today --raw {sandbox.repo}/raw"
     )
     assert _stamp(sandbox) == "2026-10-23"
     log = sandbox.guard_log.read_text(encoding="utf-8")
