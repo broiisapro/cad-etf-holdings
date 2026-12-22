@@ -123,6 +123,22 @@ _MONTHS = {
 }
 _DATE_TOKEN = r"\d{1,2}\s+\w+\s+\d{4}|\w+\s+\d{1,2},?\s+\d{4}|\d{4}-\d{2}-\d{2}"
 
+# The whole name has to be a metal together with a sign that the metal itself is
+# held: "physical", a bar or bullion form, or a weight. Companies, trusts and
+# funds named after a metal ("... Silver Trust") therefore stay securities.
+_WEIGHT_UNIT = r"(?:(?:troy\s+)?(?:oz\.?|ounces?)|grams?|g|kilograms?|kilos?|kg)"
+_METAL_WEIGHT = rf"\d[\d,. ]*\s*{_WEIGHT_UNIT}"
+_BULLION_NAME = re.compile(
+    r"(?P<physical>(?:physical|allocated|unallocated)\s+)?"
+    rf"(?P<lead>{_METAL_WEIGHT}\s+(?:of\s+)?)?"
+    r"(?:gold|silver|platinum|palladium)"
+    r"(?P<form>\s+(?:bullion|bars?|ingots?))?"
+    rf"(?P<tail>\s*[,:\u2013\u2014-]?\s*"
+    rf"(?:\(\s*(?:{_METAL_WEIGHT}|{_WEIGHT_UNIT})\s*\)|{_METAL_WEIGHT}))?",
+    re.IGNORECASE,
+)
+_NOTE_MARKS = re.compile(r"(?:\s*(?:\*|\u2020|\u2021|\(\d{1,2}\)|[\u00b9\u00b2\u00b3]))+$")
+
 
 class QpdPdfError(ValueError):
     """Raised when a disclosure PDF cannot be interpreted."""
@@ -639,7 +655,14 @@ def _sector_candidate(text: str) -> bool:
     return bool(re.fullmatch(r"[A-Za-z][A-Za-z &'()/.,-]*", text))
 
 
+def _is_bullion(name: str) -> bool:
+    match = _BULLION_NAME.fullmatch(_NOTE_MARKS.sub("", name))
+    return match is not None and any(match.group("physical", "lead", "form", "tail"))
+
+
 def _asset_class(name: str) -> str:
+    if _is_bullion(name):
+        return "commodity"
     lowered = name.lower()
     if re.match(r"^cash\b", lowered):
         return "cash"
