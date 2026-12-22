@@ -247,7 +247,9 @@ _NOTES: tuple[str, ...] = (
     "seeded from the run seed and the event. market_model refits alpha/beta "
     "at each pseudo-event. The pooled pseudo CAR distribution and the k "
     "placebo cross-sectional means locate the real mean (real_percentile, "
-    "mean_percentile, empirical_p).",
+    "mean_percentile, empirical_p). An event whose symbol has no eligible "
+    "pseudo day is left out of the baseline; placebo n_events reports how "
+    "many events were sampled and real_mean_car is measured over those.",
     "Size buckets split each source kind's used events, ordered by "
     "weight_after, into three near-equal contiguous groups (small, medium, "
     "large; sizes differ by at most one) and report n, mean CAR, t and "
