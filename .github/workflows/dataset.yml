@@ -1,0 +1,157 @@
+name: Dataset release
+
+# Weekly derived-aggregates dataset release (Epic 08). Demo mode always builds
+# the committed synthetic store and uploads the release files as an artifact;
+# synthetic fixtures are safe to publish (D31, D62). Real-data publication is
+# off until the human approves it (D79): the release job runs only when the
+# repository variable ETFH_DATASET_RELEASE is "true" and the private data
+# repository deploy key is configured, and it publishes aggregates only
+# (D77/D79). Nothing raw is uploaded, summarized or released.
+on:
+  schedule:
+    # Saturdays at 14:37 UTC, after the weekly digest build at 13:23 UTC.
+    - cron: "37 14 * * 6"
+  workflow_dispatch:
+    inputs:
+      asof:
+        description: "Release as-of date (YYYY-MM-DD); empty means today (UTC) in real mode"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dataset
+  cancel-in-progress: false
+
+jobs:
+  demo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
+      - name: Install Python 3.12
+        run: uv python install 3.12
+      - name: Sync dependencies
+        run: uv sync --frozen
+      - name: Build the synthetic store
+        run: uv run etfh build --raw tests/fixtures/raw_synthetic --out "$RUNNER_TEMP/build"
+      - name: Build the dataset release
+        run: |
+          uv run etfh dataset build \
+            --db "$RUNNER_TEMP/build/etfh.duckdb" \
+            --out "$RUNNER_TEMP/dataset" \
+            --asof 2026-11-03
+      - name: Upload the dataset artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: dataset-demo
+          path: ${{ runner.temp }}/dataset
+          retention-days: 30
+          if-no-files-found: error
+
+  release:
+    # D79: real-data publication ships disabled; the human turns it on by
+    # setting the repository variable ETFH_DATASET_RELEASE to "true".
+    if: vars.ETFH_DATASET_RELEASE == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - name: Check the required configuration
+        # Fails before any checkout or fetch so a missing secret is a clear
+        # one-line error. Only the secret name is printed, never its value.
+        env:
+          ETFH_DATA_DEPLOY_KEY: ${{ secrets.ETFH_DATA_DEPLOY_KEY }}
+        run: |
+          set -u
+          if [ -z "${ETFH_DATA_DEPLOY_KEY:-}" ]; then
+            echo "::error::dataset release is enabled but the ETFH_DATA_DEPLOY_KEY secret is unset (D79)"
+            exit 1
+          fi
+
+      # Same pinned actions as ci.yml (D60/D81): a version bump happens there
+      # first, then here.
+      - uses: actions/checkout@v7
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
+      - name: Install Python 3.12
+        run: uv python install 3.12
+      - name: Sync dependencies
+        run: uv sync --frozen
+
+      - name: Check out the private data repository
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ vars.ETFH_DATA_REPO || 'broiisapro/cad-etf-holdings-data' }}
+          path: data
+          ssh-key: ${{ secrets.ETFH_DATA_DEPLOY_KEY }}
+
+      - name: Determine the release date
+        id: asof
+        env:
+          REQUESTED_ASOF: ${{ inputs.asof }}
+        run: |
+          set -eu
+          if [ -n "${REQUESTED_ASOF:-}" ]; then
+            asof="$REQUESTED_ASOF"
+          else
+            asof="$(date -u +%F)"
+          fi
+          if ! printf '%s\n' "$asof" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'; then
+            echo "::error::as-of date must be YYYY-MM-DD"
+            exit 1
+          fi
+          echo "asof=$asof" >> "$GITHUB_OUTPUT"
+
+      - name: Build from the private data repository
+        run: uv run etfh build --raw data/raw --out "$RUNNER_TEMP/build"
+
+      - name: Build the dataset release
+        run: |
+          uv run etfh dataset build \
+            --db "$RUNNER_TEMP/build/etfh.duckdb" \
+            --out "$RUNNER_TEMP/dataset" \
+            --asof "${{ steps.asof.outputs.asof }}"
+
+      - name: Publish the dataset release
+        # D77/D79: only the generated dataset directory is released; the data
+        # checkout stays on the runner and is never uploaded or summarized.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: data-${{ steps.asof.outputs.asof }}
+          ASOF: ${{ steps.asof.outputs.asof }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/dataset"
+          data_checkout="$(cd data && pwd -P)"
+          if grep -r -I -l -F -e "$data_checkout" "$out" >/dev/null 2>&1; then
+            echo "::error::dataset release contains the data checkout path"
+            exit 1
+          fi
+          files=()
+          while IFS= read -r file; do
+            files+=("$file")
+          done < <(find "$out" -maxdepth 1 -type f | sort)
+          notes="$RUNNER_TEMP/release-notes.md"
+          {
+            echo "Weekly derived-aggregates dataset as of $ASOF."
+            echo
+            echo "Aggregates only (D79): no holdings rows, security names, identifiers or individual security weights."
+            echo "Files are listed in manifest.json and checksummed in SHA256SUMS."
+          } > "$notes"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${files[@]}" --clobber
+          else
+            gh release create "$TAG" "${files[@]}" \
+              --title "Dataset $ASOF" \
+              --notes-file "$notes" \
+              --latest=false
+          fi
