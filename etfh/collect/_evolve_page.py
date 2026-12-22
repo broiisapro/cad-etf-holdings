@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -27,6 +28,8 @@ from etfh.registry import Fund
 from etfh.storage import RawStore
 
 __all__ = ["SavedPage", "load_product_page", "product_page_url", "save_product_page"]
+
+_LOGGER = logging.getLogger(__name__)
 
 _PRODUCT_PAGE = "https://evolveetfs.com/product/{slug}"
 # A backstop for a run repeated with an old --date: never reuse a page this old.
@@ -74,11 +77,14 @@ def save_product_page(
     day: date,
     fetched_at: datetime,
 ) -> None:
-    """Keep the ``200`` response to a request for ``url`` made collecting ``day``."""
+    """Keep the ``200`` response to a request for ``url`` made collecting ``day``.
+
+    A failed write is only logged: the metrics pass then requests the page
+    itself, whereas an error here would cost the day's holdings files.
+    """
     if response.status_code != 200:
         return
     body_path, meta_path = _paths(store, url)
-    body_path.parent.mkdir(parents=True, exist_ok=True)
     meta = {
         "url": url,
         "response_url": str(response.url),
@@ -87,8 +93,12 @@ def save_product_page(
         "sha256": hashlib.sha256(response.content).hexdigest(),
         "headers": {name: response.headers[name] for name in _HEADERS if name in response.headers},
     }
-    _replace(body_path, response.content)
-    _replace(meta_path, (json.dumps(meta, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    try:
+        body_path.parent.mkdir(parents=True, exist_ok=True)
+        _replace(body_path, response.content)
+        _replace(meta_path, (json.dumps(meta, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    except OSError as error:
+        _LOGGER.warning("product page not saved for reuse: %s", error)
 
 
 def load_product_page(store: RawStore, url: str, day: date) -> SavedPage | None:

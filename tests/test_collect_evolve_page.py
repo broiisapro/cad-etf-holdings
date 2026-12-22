@@ -367,6 +367,16 @@ def test_a_page_the_holdings_pass_could_not_fetch_is_requested_again(tmp_path: P
     assert site.paths == ["/product/evla"]
 
 
+def test_a_page_that_cannot_be_saved_does_not_cost_the_holdings_file(tmp_path: Path) -> None:
+    (tmp_path / ".etfh").write_text("a file where the directory belongs", encoding="utf-8")
+    store = RawStore(tmp_path / "raw")
+
+    assert len(_daily(_Site(), store)) == 1
+    site = _Site()
+    assert len(_metrics(site, store)) == 1
+    assert site.paths == ["/product/evla"]
+
+
 def test_a_not_allowed_metrics_source_stores_nothing_from_a_saved_page(tmp_path: Path) -> None:
     store = RawStore(tmp_path / "raw")
     _daily(_Site(), store)
