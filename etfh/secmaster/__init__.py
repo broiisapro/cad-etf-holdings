@@ -24,13 +24,14 @@ from etfh.secmaster.names import (
     normalize_name,
     reference_names,
 )
-from etfh.secmaster.openfigi import FigiLookup
+from etfh.secmaster.openfigi import FigiLookup, Listing
 from etfh.secmaster.overrides import Override, load_overrides
 from etfh.secmaster.reports import fuzzy_proposals, unmatched_report
 from etfh.secmaster.resolve import SecurityMaster
 
 __all__ = [
     "FigiLookup",
+    "Listing",
     "Override",
     "SecurityMaster",
     "composite_code",

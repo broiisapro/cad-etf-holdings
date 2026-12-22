@@ -43,12 +43,13 @@ import os
 import re
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-__all__ = ["FigiLookup"]
+__all__ = ["FigiLookup", "Listing"]
 
 _URL = "https://api.openfigi.com/v3/mapping"
 _WINDOW_SECONDS = 60.0
@@ -84,6 +85,22 @@ _HOME_MARKET_CODES: dict[str, str] = {
     "SE": "SS",
     "US": "US",
 }
+
+
+@dataclass(frozen=True, slots=True)
+class Listing:
+    """One listing row of an OpenFIGI mapping answer.
+
+    ``ticker`` and ``exch_code`` name the venue listing; ``composite_figi``,
+    ``market_sector`` and ``security_type`` are stored with it. A field the
+    answer omitted is ``None``.
+    """
+
+    ticker: str | None
+    exch_code: str | None
+    composite_figi: str | None
+    market_sector: str | None
+    security_type: str | None
 
 
 class FigiLookup:
