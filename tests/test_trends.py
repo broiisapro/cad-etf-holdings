@@ -10,10 +10,14 @@ from typing import Any
 import duckdb
 import polars as pl
 import pytest
+from typer.main import get_command
+from typer.testing import CliRunner
 
 from etfh import analytics
 from etfh.analytics import FundNotFoundError
 from etfh.asof import cutoff_utc
+from etfh.cli import app
+from etfh.export import export_aggregates
 from etfh.trends import (
     FUND_TRENDS_COLUMNS,
     PAIR_TRENDS_COLUMNS,
@@ -23,6 +27,8 @@ from etfh.trends import (
 from tests._analytics_helpers import AS_OF, holding, make_con, standard_rows
 from tests._build_helpers import FIXTURES, build_fixture_db
 
+runner = CliRunner()
+_WIDE = {"COLUMNS": "200"}
 _GOLDEN = json.loads((FIXTURES / "expected_trends.json").read_text(encoding="utf-8"))
 
 
@@ -409,3 +415,228 @@ def test_golden_pair_trends_on_the_synthetic_store(
 ) -> None:
     frame = pair_trends(synthetic_con, "SYNA", "SYNB", date(2026, 10, 29), date(2026, 11, 3))
     assert _normalize_pair_rows(frame) == _GOLDEN["pair_syna_synb"]["rows"]
+
+
+def test_trends_help_lists_the_options(synthetic_db_path: Path) -> None:
+    result = runner.invoke(
+        app,
+        [
+            "trends",
+            "--db",
+            str(synthetic_db_path),
+            "--from",
+            "2026-10-29",
+            "--to",
+            "2026-11-03",
+            "--fund",
+            "SYNA",
+            "--help",
+        ],
+        env=_WIDE,
+    )
+    assert result.exit_code == 0, result.output
+    command = get_command(app).commands["trends"]
+    options = {opt for param in command.params for opt in getattr(param, "opts", [])}
+    assert {"--db", "--from", "--to", "--fund", "--pair", "--json"} <= options
+
+
+@pytest.mark.parametrize(
+    ("case", "args"),
+    [
+        (
+            "fund_syna",
+            ["--fund", "SYNA", "--from", "2026-10-29", "--to", "2026-11-03"],
+        ),
+        (
+            "fund_synb",
+            ["--fund", "SYNB", "--from", "2026-10-29", "--to", "2026-11-03"],
+        ),
+        (
+            "pair_syna_synb",
+            ["--pair", "SYNA,SYNB", "--from", "2026-10-29", "--to", "2026-11-03"],
+        ),
+    ],
+)
+def test_trends_json_golden_on_the_synthetic_store(
+    synthetic_db_path: Path, case: str, args: list[str]
+) -> None:
+    result = runner.invoke(
+        app,
+        ["trends", *args, "--db", str(synthetic_db_path), "--json"],
+        env=_WIDE,
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == _GOLDEN[case]
+
+
+def test_trends_text_output(synthetic_db_path: Path) -> None:
+    fund = runner.invoke(
+        app,
+        [
+            "trends",
+            "--fund",
+            "SYNA",
+            "--from",
+            "2026-10-29",
+            "--to",
+            "2026-11-03",
+            "--db",
+            str(synthetic_db_path),
+        ],
+        env=_WIDE,
+    )
+    assert fund.exit_code == 0, fund.output
+    assert "trends SYNA 2026-10-29..2026-11-03: 6 as-of date(s)" in fund.output
+    assert "2026-10-30  as_of=2026-10-30  holdings=24  top10=0.6086" in fund.output
+    assert "2026-10-29  as_of=2026-10-29  holdings=24  top10=0.6269  hhi=0.0507  turnover=-" in (
+        fund.output
+    )
+
+    pair = runner.invoke(
+        app,
+        [
+            "trends",
+            "--pair",
+            "SYNA,SYNB",
+            "--from",
+            "2026-10-29",
+            "--to",
+            "2026-11-03",
+            "--db",
+            str(synthetic_db_path),
+        ],
+        env=_WIDE,
+    )
+    assert pair.exit_code == 0, pair.output
+    assert "overlap trends SYNA/SYNB 2026-10-29..2026-11-03: 6 as-of date(s)" in pair.output
+    assert "2026-10-29  as_of=2026-10-29/2026-10-29  overlap=0.2725  common=8" in pair.output
+
+
+def test_trends_arguments_and_errors_exit_two(synthetic_db_path: Path) -> None:
+    base = ["--db", str(synthetic_db_path), "--from", "2026-10-29", "--to", "2026-11-03"]
+    neither = runner.invoke(app, ["trends", *base], env=_WIDE)
+    assert neither.exit_code == 2, neither.output
+    assert "exactly one of --fund or --pair" in neither.output
+
+    both = runner.invoke(app, ["trends", "--fund", "SYNA", "--pair", "SYNA,SYNB", *base], env=_WIDE)
+    assert both.exit_code == 2, both.output
+    assert "exactly one of --fund or --pair" in both.output
+
+    for bad_pair in ("SYNA", "SYNA,SYNB,SYNE", "SYNA,", ",SYNB"):
+        result = runner.invoke(app, ["trends", "--pair", bad_pair, *base], env=_WIDE)
+        assert result.exit_code == 2, result.output
+        assert "--pair must be two fund tickers" in result.output
+
+    reversed_range = runner.invoke(
+        app,
+        [
+            "trends",
+            "--fund",
+            "SYNA",
+            "--db",
+            str(synthetic_db_path),
+            "--from",
+            "2026-11-03",
+            "--to",
+            "2026-10-29",
+        ],
+        env=_WIDE,
+    )
+    assert reversed_range.exit_code == 2, reversed_range.output
+    assert "--from must not be after --to" in reversed_range.output
+
+    unknown = runner.invoke(app, ["trends", "--fund", "NOPE", *base], env=_WIDE)
+    assert unknown.exit_code == 2, unknown.output
+    assert "unknown fund 'NOPE'" in unknown.output
+
+    missing_db = runner.invoke(
+        app,
+        [
+            "trends",
+            "--fund",
+            "SYNA",
+            "--db",
+            str(synthetic_db_path.parent / "absent.duckdb"),
+            "--from",
+            "2026-10-29",
+            "--to",
+            "2026-11-03",
+        ],
+        env=_WIDE,
+    )
+    assert missing_db.exit_code == 2, missing_db.output
+    assert "database not found" in missing_db.output
+
+
+def test_trends_empty_range_is_valid_empty_json(synthetic_db_path: Path) -> None:
+    result = runner.invoke(
+        app,
+        [
+            "trends",
+            "--fund",
+            "SYNA",
+            "--db",
+            str(synthetic_db_path),
+            "--from",
+            "2026-10-01",
+            "--to",
+            "2026-10-02",
+            "--json",
+        ],
+        env=_WIDE,
+    )
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["rows"] == []
+    assert payload["fund"] == "SYNA"
+
+
+def test_export_writes_aggregate_trends_csv(synthetic_db_path: Path, tmp_path: Path) -> None:
+    out_dir = tmp_path / "exports"
+    connection = duckdb.connect(str(synthetic_db_path), read_only=True)
+    try:
+        paths = export_aggregates(
+            connection, out_dir, asof=date(2026, 11, 3), funds=["SYNA", "SYNB"]
+        )
+    finally:
+        connection.close()
+    assert [path.name for path in paths] == [
+        "overlap_matrix.csv",
+        "concentration.csv",
+        "sector_breakdown.csv",
+        "trends.csv",
+    ]
+    trends = pl.read_csv(out_dir / "trends.csv", try_parse_dates=True)
+    assert trends.columns == [
+        "fund",
+        "asof",
+        "as_of_date",
+        "n_holdings",
+        "top10_weight",
+        "hhi",
+        "turnover",
+        "partial",
+    ]
+    assert trends.height == 12
+    assert sorted(trends["fund"].unique().to_list()) == ["SYNA", "SYNB"]
+    syna = trends.filter(trends["fund"] == "SYNA")
+    golden = _GOLDEN["fund_syna"]["rows"]
+    assert [day.isoformat() for day in syna["asof"].to_list()] == [row["asof"] for row in golden]
+    assert [int(value) for value in syna["n_holdings"].to_list()] == [
+        row["n_holdings"] for row in golden
+    ]
+    assert [f"{value:.6f}" for value in syna["top10_weight"].to_list()] == [
+        row["top10_weight"] for row in golden
+    ]
+    text = (out_dir / "trends.csv").read_text(encoding="utf-8")
+    for forbidden in (
+        "security_id",
+        "security_name",
+        "security_ticker",
+        "isin",
+        "cusip",
+        "ISIN:",
+        "CUSIP:",
+        "Quarrystone",
+    ):
+        assert forbidden not in text
