@@ -88,6 +88,10 @@ def _handler(
 
 def test_page_url_uses_lower_case_ticker() -> None:
     assert metrics_page_url(_fund(ticker="EVMF")) == "https://evolveetfs.com/product/evmf"
+    assert (
+        metrics_page_url(_fund(ticker="EVMF.U", params={"evolve_file_ticker": "EVMF"}))
+        == "https://evolveetfs.com/product/evmf"
+    )
 
 
 def test_nav_date_reads_the_first_as_at_date() -> None:

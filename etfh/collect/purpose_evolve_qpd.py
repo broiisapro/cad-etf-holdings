@@ -419,7 +419,8 @@ class EvolveQpdCollector:
         return _EVOLVE_PRODUCT.format(ticker=ticker.strip().upper())
 
     def _product_page(self, fund: Fund, client: PoliteClient, source: Source) -> str:
-        product_url = self.product_url(fund.ticker)
+        stem = fund.params.get("evolve_file_ticker") or fund.ticker
+        product_url = self.product_url(stem)
         try:
             response = client.get(product_url, source=source)
         except RobotsDisallowedError as exc:

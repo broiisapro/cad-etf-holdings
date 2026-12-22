@@ -33,8 +33,14 @@ _AUM = re.compile(r"data-key=\"aum\"", re.IGNORECASE)
 
 
 def metrics_page_url(fund: Fund) -> str:
-    """The product page URL for ``fund``."""
-    return _PAGE.format(ticker=fund.ticker.lower())
+    """The product page URL for ``fund``.
+
+    USD-only Evolve funds list a class ticker such as ``HISU.U`` but publish
+    the product page and files under the base stem ``HISU`` recorded in
+    ``evolve_file_ticker``.
+    """
+    stem = fund.params.get("evolve_file_ticker") or fund.ticker
+    return _PAGE.format(ticker=stem.lower())
 
 
 def nav_date_from_html(html: str) -> date | None:
