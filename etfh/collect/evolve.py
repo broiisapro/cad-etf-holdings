@@ -4,9 +4,9 @@ The static download URL never changes, and the CSV itself has no date. The
 fund page states the holdings date ("Holdings As at October 07, 2026"), so the
 collector fetches the page first and records that date as the raw file's
 as-of hint. The page is saved for the metrics pass, which reads the same one
-(``_evolve_page``). The CSV request is conditional so an unchanged file produces a 304
-and no new version. The source's recorded minimum interval is 10 seconds;
-``PoliteClient`` enforces it and tests use the injectable clock.
+(``_evolve_page``). The CSV request is conditional so an unchanged file
+produces a 304 and no new version. The source's recorded minimum interval is
+10 seconds; ``PoliteClient`` enforces it and tests use the injectable clock.
 """
 
 from __future__ import annotations
