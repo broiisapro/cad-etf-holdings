@@ -124,5 +124,17 @@ fi
 
 uv run etfh export --db "$BUILD_DIR/etfh.duckdb" --out "$AGGREGATES_DIR" --asof "$DATE"
 
+# A red run must say why in the log, not only in the step summary. The raw
+# files were already pushed above (D77 order), so the message says that too.
+if [ "$QA_STATUS" -ne 0 ]; then
+    case "$QA_STATUS" in
+        1) QA_REASON="database inconsistent or missing tables (an errored input is not accounted for as excluded)" ;;
+        3) QA_REASON="unmatched-weight threshold exceeded (informational gate)" ;;
+        *) QA_REASON="unexpected QA exit status" ;;
+    esac
+    echo "etfh: qa exited $QA_STATUS: $QA_REASON; raw files for $DATE were pushed before the build (D77)" >&2
+    echo "::error::etfh qa exited $QA_STATUS: $QA_REASON; see the job summary for the publish-safe QA report"
+fi
+
 echo "etfh: collect done $DATE qa_exit=$QA_STATUS"
 exit "$QA_STATUS"
