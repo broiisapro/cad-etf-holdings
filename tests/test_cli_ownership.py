@@ -8,6 +8,7 @@ from typing import Any
 
 import duckdb
 import pytest
+from typer.main import get_command
 from typer.testing import CliRunner
 
 from etfh.cli import app
@@ -62,8 +63,16 @@ def _write_handmade_db(
 def test_owners_help_lists_the_options(owners_db: Path) -> None:
     result = _run("owners", "SYNA", "--db", str(owners_db), "--help")
     assert result.exit_code == 0, result.output
-    for option in ("--asof", "--from", "--to", "--json", "--include-partial"):
-        assert option in result.output, option
+    command = get_command(app).commands["owners"]
+    options = {opt for param in command.params for opt in getattr(param, "opts", [])}
+    assert {
+        "--db",
+        "--asof",
+        "--from",
+        "--to",
+        "--json",
+        "--include-partial",
+    } <= options
 
 
 @pytest.mark.parametrize(
