@@ -28,7 +28,7 @@ import duckdb
 import polars as pl
 from polars.datatypes import DataType, DataTypeClass
 
-from etfh import analytics, qa
+from etfh import analytics, flowcheck, qa
 
 UNMATCHED_NOTE_THRESHOLD = 0.20
 """Overlap understates when a fund's unmatched weight share exceeds this value."""
@@ -114,6 +114,21 @@ class MetricsFinding:
     source_id: str
     check: str
     severity: str
+    detail: str
+
+
+@dataclass(frozen=True, slots=True)
+class FlowFinding:
+    """One flow-check warning from :func:`etfh.flowcheck.flow_checks`."""
+
+    as_of_date: date
+    prev_as_of_date: date | None
+    source_id: str
+    check: str
+    severity: str
+    observed: float
+    expected: float
+    tolerance: float
     detail: str
 
 
@@ -204,6 +219,7 @@ class FundMetrics:
     history: pl.DataFrame
     flows: pl.DataFrame
     method: str
+    flow_checks: tuple[FlowFinding, ...] = ()
 
     @property
     def has_metrics(self) -> bool:
@@ -503,6 +519,7 @@ def fund_metrics(
         history=history,
         flows=_flow_history(con, fund, history, asof),
         method=analytics.FLOW_METHOD,
+        flow_checks=_flow_checks(con, fund, asof),
     )
 
 
@@ -529,6 +546,36 @@ def _flow_history(
         return analytics.flows(con, fund, start, end, asof=asof)
     except (analytics.FundNotFoundError, duckdb.Error):
         return pl.DataFrame(schema=_FLOW_SCHEMA)
+
+
+def _flow_checks(
+    con: duckdb.DuckDBPyConnection,
+    fund: str,
+    asof: date,
+) -> tuple[FlowFinding, ...]:
+    """``flowcheck.flow_checks`` for one fund, empty when it has no metrics."""
+    try:
+        frame = flowcheck.flow_checks(con, asof, fund=fund)
+    except (analytics.FundNotFoundError, duckdb.Error):
+        return ()
+    findings: list[FlowFinding] = []
+    for row in frame.iter_rows(named=True):
+        findings.append(
+            FlowFinding(
+                as_of_date=cast(date, row["as_of_date"]),
+                prev_as_of_date=(
+                    None if row["prev_as_of_date"] is None else cast(date, row["prev_as_of_date"])
+                ),
+                source_id=str(row["source_id"]),
+                check=str(row["check"]),
+                severity=str(row["severity"]),
+                observed=float(row["observed"]),
+                expected=float(row["expected"]),
+                tolerance=float(row["tolerance"]),
+                detail=str(row["detail"]),
+            )
+        )
+    return tuple(findings)
 
 
 def understated_note(qualities: Sequence[FundQuality]) -> str | None:
