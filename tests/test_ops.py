@@ -621,3 +621,456 @@ def test_guard_state_file_lives_under_the_repo_cache(tmp_path: Path) -> None:
     assert sandbox.stamp == sandbox.repo / ".cache" / "etfh" / "last-collect-date"
     assert sandbox.stamp.is_file()
     assert Path(f"{sandbox.repo}/.cache/etfh").is_dir()
+
+
+# ---------------------------------------------------------------------------
+# Data-repository sync (D77, D92)
+# ---------------------------------------------------------------------------
+
+GIT = shutil.which("git")
+SYNC_PLIST_PATH = OPS_DIR / "launchd" / "com.etfh.collect-sync.plist"
+
+
+def _git(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    assert GIT is not None
+    return subprocess.run(
+        [GIT, *args],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=cwd,
+    )
+
+
+def _data_checkout(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """A bare remote, a seed clone that pushes to it and a consumer checkout."""
+    remote = tmp_path / "data-remote.git"
+    seed = tmp_path / "data-seed"
+    checkout = tmp_path / "data-checkout"
+    assert _git("init", "-q", "--bare", str(remote)).returncode == 0
+    assert _git("-C", str(remote), "symbolic-ref", "HEAD", "refs/heads/main").returncode == 0
+    assert _git("init", "-q", str(seed)).returncode == 0
+    assert _git("-C", str(seed), "symbolic-ref", "HEAD", "refs/heads/main").returncode == 0
+    assert _git("-C", str(seed), "config", "user.name", "Sync Test").returncode == 0
+    assert _git("-C", str(seed), "config", "user.email", "sync@example.invalid").returncode == 0
+    raw_file = seed / "raw" / "synthetic" / "SYNA" / "2026-10-29" / "20261029T220000Z.csv"
+    raw_file.parent.mkdir(parents=True)
+    raw_file.write_text("ticker,weight\nMAPL,0.5\n", encoding="utf-8")
+    assert _git("-C", str(seed), "add", "-A").returncode == 0
+    assert _git("-C", str(seed), "commit", "-q", "-m", "data: seed").returncode == 0
+    assert _git("-C", str(seed), "remote", "add", "origin", str(remote)).returncode == 0
+    assert _git("-C", str(seed), "push", "-q", "origin", "main").returncode == 0
+    assert _git("clone", "-q", str(remote), str(checkout)).returncode == 0
+    return remote, seed, checkout
+
+
+def _push_new_day(seed: Path, ticker: str = "SYNB") -> str:
+    relative = f"raw/synthetic/{ticker}/2026-10-30/20261030T220000Z.csv"
+    path = seed / relative
+    path.parent.mkdir(parents=True)
+    path.write_text("ticker,weight\nMAPL,0.6\n", encoding="utf-8")
+    assert _git("-C", str(seed), "add", "-A").returncode == 0
+    assert _git("-C", str(seed), "commit", "-q", "-m", "data: next day").returncode == 0
+    assert _git("-C", str(seed), "push", "-q", "origin", "main").returncode == 0
+    return relative
+
+
+def _run_sync(
+    sandbox: Sandbox,
+    checkout: Path,
+    raw_dir: Path,
+    *,
+    path: str | None = None,
+    uv_dirs: str | None = "",
+    build_exit: int = 0,
+    qa_exit: int = 0,
+    verify_exit: int = 0,
+    sync_exit: int = 0,
+    sync_output: str = "",
+) -> subprocess.CompletedProcess[str]:
+    return _run(
+        sandbox.repo / "ops" / "sync_from_data_repo.sh",
+        sandbox,
+        args=(str(checkout), str(raw_dir)),
+        path=path,
+        uv_dirs=uv_dirs,
+        build_exit=build_exit,
+        qa_exit=qa_exit,
+        verify_exit=verify_exit,
+        sync_exit=sync_exit,
+        sync_output=sync_output,
+    )
+
+
+def test_sync_pulls_verifies_syncs_builds_and_reports_qa(tmp_path: Path) -> None:
+    sandbox = _sandbox(tmp_path)
+    _remote, seed, checkout = _data_checkout(tmp_path)
+    relative = _push_new_day(seed)
+    raw_dir = tmp_path / "mac-raw"
+
+    result = _run_sync(sandbox, checkout, raw_dir)
+
+    assert result.returncode == 0, result.stderr
+    assert (checkout / relative).is_file()
+    assert sandbox.etfh_log.read_text(encoding="utf-8").splitlines() == [
+        f"verify-raw --raw {checkout}/raw",
+        f"sync-raw --from {checkout}/raw --to {raw_dir}",
+        f"build --raw {raw_dir} --out {sandbox.repo}/build",
+        f"qa --db {sandbox.repo}/build/etfh.duckdb",
+    ]
+    assert f"synced raw from {checkout} to {raw_dir}" in result.stdout
+    assert "etfh: sync done" in result.stdout
+    assert "qa_exit=0" in result.stdout
+
+
+def test_sync_loads_dotenv_for_build_options_without_echoing_secrets(tmp_path: Path) -> None:
+    sandbox = _sandbox(tmp_path)
+    _remote, _seed, checkout = _data_checkout(tmp_path)
+    (sandbox.repo / ".env").write_text(
+        "OPENFIGI_API_KEY=super-secret-value\nETFH_OPENFIGI=1\n", encoding="utf-8"
+    )
+
+    result = _run_sync(sandbox, checkout, tmp_path / "mac-raw")
+
+    assert result.returncode == 0, result.stderr
+    assert "super-secret-value" not in result.stdout + result.stderr
+    lines = sandbox.etfh_log.read_text(encoding="utf-8").splitlines()
+    assert lines[2] == (f"build --raw {tmp_path / 'mac-raw'} --out {sandbox.repo}/build --openfigi")
+
+
+def test_sync_uses_the_same_uv_search_list_as_collect(tmp_path: Path) -> None:
+    sandbox = _sandbox(tmp_path)
+    _remote, _seed, checkout = _data_checkout(tmp_path)
+    local_bin = sandbox.home / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    (sandbox.bin_dir / "uv").rename(local_bin / "uv")
+
+    result = _run_sync(
+        sandbox,
+        checkout,
+        tmp_path / "mac-raw",
+        path="/usr/bin:/bin",
+        uv_dirs=None,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert f"path={local_bin}:" in sandbox.env_log.read_text(encoding="utf-8")
+
+
+def test_sync_reports_conflicts_and_exits_nonzero_before_building(tmp_path: Path) -> None:
+    sandbox = _sandbox(tmp_path)
+    _remote, _seed, checkout = _data_checkout(tmp_path)
+    conflict_output = (
+        f"sync {checkout}/raw -> {tmp_path / 'mac-raw'}: 0 copied, 0 identical, 1 conflict(s)\n"
+        "conflict: synthetic/SYNA/2026-10-29/20261029T220000Z.csv: "
+        "destination holds different bytes, not overwritten\n"
+    )
+
+    result = _run_sync(
+        sandbox,
+        checkout,
+        tmp_path / "mac-raw",
+        sync_exit=1,
+        sync_output=conflict_output,
+    )
+
+    assert result.returncode == 1
+    assert "conflict: synthetic/SYNA/" in result.stdout
+    assert "sync-raw exited 1" in result.stderr
+    assert "synced raw from" not in result.stdout
+    assert sandbox.etfh_log.read_text(encoding="utf-8").splitlines() == [
+        f"verify-raw --raw {checkout}/raw",
+        f"sync-raw --from {checkout}/raw --to {tmp_path / 'mac-raw'}",
+    ]
+
+
+def test_sync_stops_when_verification_fails(tmp_path: Path) -> None:
+    sandbox = _sandbox(tmp_path)
+    _remote, _seed, checkout = _data_checkout(tmp_path)
+
+    result = _run_sync(sandbox, checkout, tmp_path / "mac-raw", verify_exit=1)
+
+    assert result.returncode == 1
+    assert "synced raw from" not in result.stdout
+    assert sandbox.etfh_log.read_text(encoding="utf-8").splitlines() == [
+        f"verify-raw --raw {checkout}/raw"
+    ]
+
+
+def test_sync_stops_when_the_pull_cannot_fast_forward(tmp_path: Path) -> None:
+    sandbox = _sandbox(tmp_path)
+    _remote, seed, checkout = _data_checkout(tmp_path)
+    _push_new_day(seed)
+    local = checkout / "local.txt"
+    local.write_text("diverged\n", encoding="utf-8")
+    assert _git("-C", str(checkout), "config", "user.name", "Sync Test").returncode == 0
+    assert _git("-C", str(checkout), "config", "user.email", "sync@example.invalid").returncode == 0
+    assert _git("-C", str(checkout), "add", "local.txt").returncode == 0
+    assert _git("-C", str(checkout), "commit", "-q", "-m", "local change").returncode == 0
+
+    result = _run_sync(sandbox, checkout, tmp_path / "mac-raw")
+
+    assert result.returncode != 0
+    assert "synced raw from" not in result.stdout
+    assert not sandbox.etfh_log.exists()
+
+
+def test_sync_continues_to_qa_after_a_build_problem(tmp_path: Path) -> None:
+    sandbox = _sandbox(tmp_path)
+    _remote, _seed, checkout = _data_checkout(tmp_path)
+
+    result = _run_sync(sandbox, checkout, tmp_path / "mac-raw", build_exit=1)
+
+    assert result.returncode == 0, result.stderr
+    assert "build exited 1" in result.stderr
+    assert sandbox.etfh_log.read_text(encoding="utf-8").splitlines()[-1] == (
+        f"qa --db {sandbox.repo}/build/etfh.duckdb"
+    )
+
+
+def test_sync_exits_with_the_qa_status(tmp_path: Path) -> None:
+    sandbox = _sandbox(tmp_path)
+    _remote, _seed, checkout = _data_checkout(tmp_path)
+
+    result = _run_sync(sandbox, checkout, tmp_path / "mac-raw", qa_exit=3)
+
+    assert result.returncode == 3
+    assert "qa_exit=3" in result.stdout
+
+
+def test_sync_fails_clearly_when_uv_is_missing(tmp_path: Path) -> None:
+    sandbox = _sandbox(tmp_path)
+    _remote, _seed, checkout = _data_checkout(tmp_path)
+    (sandbox.bin_dir / "uv").unlink()
+
+    result = _run_sync(sandbox, checkout, tmp_path / "mac-raw", uv_dirs="")
+
+    assert result.returncode == 2
+    assert "uv is not on PATH" in result.stderr
+    assert not sandbox.etfh_log.exists()
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        ((), "usage:"),
+        (("only-one",), "usage:"),
+        (("one", "two", "three"), "usage:"),
+    ],
+)
+def test_sync_rejects_the_wrong_number_of_arguments(
+    tmp_path: Path, args: tuple[str, ...], message: str
+) -> None:
+    sandbox = _sandbox(tmp_path)
+    result = _run(sandbox.repo / "ops" / "sync_from_data_repo.sh", sandbox, args=args)
+    assert result.returncode == 2
+    assert message in result.stderr
+
+
+def test_sync_rejects_a_missing_or_non_git_checkout(tmp_path: Path) -> None:
+    sandbox = _sandbox(tmp_path)
+    raw_dir = tmp_path / "mac-raw"
+
+    missing = _run_sync(sandbox, tmp_path / "missing-checkout", raw_dir)
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    not_git = _run_sync(sandbox, plain, raw_dir)
+
+    assert missing.returncode == 2
+    assert "data checkout not found" in missing.stderr
+    assert not_git.returncode == 2
+    assert "is not a git checkout" in not_git.stderr
+    assert not sandbox.etfh_log.exists()
+
+
+def test_sync_rejects_a_raw_path_that_is_a_file(tmp_path: Path) -> None:
+    sandbox = _sandbox(tmp_path)
+    _remote, _seed, checkout = _data_checkout(tmp_path)
+    raw_file = tmp_path / "not-a-directory"
+    raw_file.write_text("x", encoding="utf-8")
+
+    result = _run_sync(sandbox, checkout, raw_file)
+
+    assert result.returncode == 2
+    assert "raw store path is not a directory" in result.stderr
+    assert not sandbox.etfh_log.exists()
+
+
+def test_sync_script_is_executable_and_has_the_expected_steps() -> None:
+    script = OPS_DIR / "sync_from_data_repo.sh"
+    text = script.read_text(encoding="utf-8")
+    assert os.access(script, os.X_OK)
+    assert 'git -C "$DATA_CHECKOUT" pull --ff-only' in text
+    assert 'uv run etfh verify-raw --raw "$DATA_RAW"' in text
+    assert 'uv run etfh sync-raw --from "$DATA_RAW" --to "$RAW_DIR"' in text
+    assert 'uv run etfh build "${BUILD_ARGS[@]}"' in text
+    assert 'uv run etfh qa --db "$REPO/build/etfh.duckdb"' in text
+    assert 'if [ -f "$REPO/.env" ]' in text
+    assert 'exit "$QA_STATUS"' in text
+
+
+def test_sync_plist_has_the_expected_job_and_arguments() -> None:
+    data = plistlib.loads(SYNC_PLIST_PATH.read_bytes())
+    assert data["Label"] == "com.etfh.collect"
+    assert data["ProgramArguments"] == [
+        "/bin/bash",
+        "__REPO__/ops/collect_guard.sh",
+        "--mode",
+        "sync",
+        "__DATA_CHECKOUT__",
+    ]
+    assert data["WorkingDirectory"] == "__REPO__"
+    assert data["StartInterval"] == 1800
+    assert data["RunAtLoad"] is True
+    text = SYNC_PLIST_PATH.read_text(encoding="utf-8")
+    assert str(REPO_ROOT) not in text
+    assert "/Users/" not in text
+
+
+def test_install_script_default_stays_collect_and_accepts_explicit_collect(
+    tmp_path: Path,
+) -> None:
+    sandbox = _sandbox(tmp_path)
+    result = _run(
+        sandbox.repo / "ops" / "install_launchd.sh",
+        sandbox,
+        args=("--mode", "collect"),
+    )
+    assert result.returncode == 0, result.stderr
+    installed = sandbox.home / "Library" / "LaunchAgents" / "com.etfh.collect.plist"
+    data = plistlib.loads(installed.read_bytes())
+    assert data["ProgramArguments"] == ["/bin/bash", f"{sandbox.repo}/ops/collect_guard.sh"]
+
+
+def test_install_script_sync_mode_selects_sync_template_and_checkout(tmp_path: Path) -> None:
+    sandbox = _sandbox(tmp_path)
+    _remote, _seed, checkout = _data_checkout(tmp_path)
+
+    result = _run(
+        sandbox.repo / "ops" / "install_launchd.sh",
+        sandbox,
+        args=("--mode", "sync", str(checkout)),
+    )
+
+    assert result.returncode == 0, result.stderr
+    installed = sandbox.home / "Library" / "LaunchAgents" / "com.etfh.collect.plist"
+    data = plistlib.loads(installed.read_bytes())
+    assert data["Label"] == "com.etfh.collect"
+    assert data["ProgramArguments"] == [
+        "/bin/bash",
+        f"{sandbox.repo}/ops/collect_guard.sh",
+        "--mode",
+        "sync",
+        str(checkout),
+    ]
+    assert data["WorkingDirectory"] == str(sandbox.repo)
+    assert data["StartInterval"] == 1800
+    assert "sync" in result.stdout
+    assert "launchctl bootstrap" in result.stdout
+    text = installed.read_text(encoding="utf-8")
+    assert "__REPO__" not in text
+    assert "__HOME__" not in text
+    assert "__DATA_CHECKOUT__" not in text
+
+
+@pytest.mark.parametrize(
+    ("make_args", "message"),
+    [
+        (lambda tmp: ("--mode", "sync"), "usage:"),
+        (lambda tmp: ("--mode", "bogus", "x"), "unknown mode"),
+        (lambda tmp: ("--mode", "sync", str(tmp / "missing")), "data checkout not found"),
+        (lambda tmp: ("only-one",), "usage:"),
+    ],
+)
+def test_install_script_rejects_bad_modes_and_missing_checkout(
+    tmp_path: Path, make_args: object, message: str
+) -> None:
+    sandbox = _sandbox(tmp_path)
+    assert callable(make_args)
+    args = make_args(tmp_path)
+    result = _run(sandbox.repo / "ops" / "install_launchd.sh", sandbox, args=args)
+    assert result.returncode == 2
+    assert message in result.stderr
+    assert not (sandbox.home / "Library" / "LaunchAgents" / "com.etfh.collect.plist").exists()
+
+
+def test_install_script_sync_rejects_a_directory_that_is_not_git(tmp_path: Path) -> None:
+    sandbox = _sandbox(tmp_path)
+    plain = tmp_path / "plain"
+    plain.mkdir()
+
+    result = _run(
+        sandbox.repo / "ops" / "install_launchd.sh",
+        sandbox,
+        args=("--mode", "sync", str(plain)),
+    )
+
+    assert result.returncode == 2
+    assert "is not a git checkout" in result.stderr
+
+
+def test_guard_sync_mode_runs_the_sync_script_and_stamps_the_day(tmp_path: Path) -> None:
+    sandbox = _sandbox(tmp_path)
+    _remote, _seed, checkout = _data_checkout(tmp_path)
+    sandbox.stamp.parent.mkdir(parents=True)
+    sandbox.stamp.write_text("2026-10-22\n", encoding="utf-8")
+
+    result = _run_guard(
+        sandbox,
+        now="2026-10-23 18:00",
+        args=("--mode", "sync", str(checkout)),
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert _stamp(sandbox) == "2026-10-23"
+    lines = sandbox.etfh_log.read_text(encoding="utf-8").splitlines()
+    assert lines == [
+        f"verify-raw --raw {checkout}/raw",
+        f"sync-raw --from {checkout}/raw --to {sandbox.repo}/raw",
+        f"build --raw {sandbox.repo}/raw --out {sandbox.repo}/build",
+        f"qa --db {sandbox.repo}/build/etfh.duckdb",
+    ]
+    log = sandbox.guard_log.read_text(encoding="utf-8")
+    assert f"starting sync (last=2026-10-22, now=2026-10-23 18:00, data={checkout})" in log
+    assert "stamped 2026-10-23" in log
+
+
+def test_guard_sync_mode_leaves_the_day_open_on_conflict(tmp_path: Path) -> None:
+    sandbox = _sandbox(tmp_path)
+    _remote, _seed, checkout = _data_checkout(tmp_path)
+
+    result = _run_guard(
+        sandbox,
+        now="2026-10-23 19:00",
+        args=("--mode", "sync", str(checkout)),
+        sync_exit=1,
+        sync_output="conflict: synthetic/SYNA/x.csv: destination holds different bytes\n",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert _stamp(sandbox) is None
+    log = sandbox.guard_log.read_text(encoding="utf-8")
+    assert "nothing synced, not stamped; retry in 30 min" in log
+    assert sandbox.etfh_log.read_text(encoding="utf-8").splitlines() == [
+        f"verify-raw --raw {checkout}/raw",
+        f"sync-raw --from {checkout}/raw --to {sandbox.repo}/raw",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (("--mode", "sync"), "requires DATA_CHECKOUT"),
+        (("--mode", "bogus", "x"), "unknown mode"),
+        (("--mode", "collect", "extra"), "takes no extra arguments"),
+        (("--mode",), "usage:"),
+    ],
+)
+def test_guard_rejects_bad_mode_arguments(
+    tmp_path: Path, args: tuple[str, ...], message: str
+) -> None:
+    sandbox = _sandbox(tmp_path)
+    result = _run_guard(sandbox, now="2026-10-23 19:00", args=args)
+    assert result.returncode == 2
+    assert message in result.stderr
+    assert not sandbox.etfh_log.exists()

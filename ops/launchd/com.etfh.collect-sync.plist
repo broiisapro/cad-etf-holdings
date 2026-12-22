@@ -4,9 +4,9 @@
 
   This file is a template: __REPO__ is the absolute path of the repository
   checkout, __HOME__ is the installing user's home directory and
-  __DATA_CHECKOUT__ is the local clone of the private data repository. Run
-  ops/install_launchd.sh sync DATA_CHECKOUT (the installer takes the mode flag
-  shown in ProgramArguments) to substitute the placeholders, write the result to
+  __DATA_CHECKOUT__ is the local clone of the private data repository. Install
+  it with ops/install_launchd.sh in sync mode (the mode flag is shown in
+  ProgramArguments) to substitute the placeholders, write the result to
   ~/Library/LaunchAgents/com.etfh.collect.plist and print the launchctl bootstrap
   command. It uses the same LaunchAgent label as collect mode, so loading it
   replaces the local collection job.
