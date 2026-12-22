@@ -1,0 +1,183 @@
+{
+  "fund_syna": {
+    "mode": "fund",
+    "fund": "SYNA",
+    "start": "2026-10-29",
+    "end": "2026-11-03",
+    "rows": [
+      {
+        "asof": "2026-10-29",
+        "as_of_date": "2026-10-29",
+        "n_holdings": 24,
+        "top10_weight": "0.626900",
+        "hhi": "0.050719",
+        "turnover": null,
+        "partial": false
+      },
+      {
+        "asof": "2026-10-30",
+        "as_of_date": "2026-10-30",
+        "n_holdings": 24,
+        "top10_weight": "0.608600",
+        "hhi": "0.047044",
+        "turnover": "0.022250",
+        "partial": false
+      },
+      {
+        "asof": "2026-10-31",
+        "as_of_date": "2026-10-30",
+        "n_holdings": 24,
+        "top10_weight": "0.608600",
+        "hhi": "0.047044",
+        "turnover": "0.000000",
+        "partial": false
+      },
+      {
+        "asof": "2026-11-01",
+        "as_of_date": "2026-10-30",
+        "n_holdings": 24,
+        "top10_weight": "0.608600",
+        "hhi": "0.047044",
+        "turnover": "0.000000",
+        "partial": false
+      },
+      {
+        "asof": "2026-11-02",
+        "as_of_date": "2026-11-02",
+        "n_holdings": 24,
+        "top10_weight": "0.589500",
+        "hhi": "0.048546",
+        "turnover": "0.299150",
+        "partial": false
+      },
+      {
+        "asof": "2026-11-03",
+        "as_of_date": "2026-11-03",
+        "n_holdings": 23,
+        "top10_weight": "0.513600",
+        "hhi": "0.030342",
+        "turnover": "0.418500",
+        "partial": false
+      }
+    ]
+  },
+  "fund_synb": {
+    "mode": "fund",
+    "fund": "SYNB",
+    "start": "2026-10-29",
+    "end": "2026-11-03",
+    "rows": [
+      {
+        "asof": "2026-10-29",
+        "as_of_date": "2026-10-29",
+        "n_holdings": 20,
+        "top10_weight": "0.700100",
+        "hhi": "0.060064",
+        "turnover": null,
+        "partial": false
+      },
+      {
+        "asof": "2026-10-30",
+        "as_of_date": "2026-10-30",
+        "n_holdings": 20,
+        "top10_weight": "0.679600",
+        "hhi": "0.057881",
+        "turnover": "0.010250",
+        "partial": false
+      },
+      {
+        "asof": "2026-10-31",
+        "as_of_date": "2026-10-30",
+        "n_holdings": 20,
+        "top10_weight": "0.683600",
+        "hhi": "0.058241",
+        "turnover": "0.002000",
+        "partial": false
+      },
+      {
+        "asof": "2026-11-01",
+        "as_of_date": "2026-10-30",
+        "n_holdings": 20,
+        "top10_weight": "0.683600",
+        "hhi": "0.058241",
+        "turnover": "0.000000",
+        "partial": false
+      },
+      {
+        "asof": "2026-11-02",
+        "as_of_date": "2026-11-02",
+        "n_holdings": 20,
+        "top10_weight": "0.642600",
+        "hhi": "0.055616",
+        "turnover": "0.258750",
+        "partial": false
+      },
+      {
+        "asof": "2026-11-03",
+        "as_of_date": "2026-11-02",
+        "n_holdings": 19,
+        "top10_weight": "0.533600",
+        "hhi": "0.030282",
+        "turnover": "0.256900",
+        "partial": false
+      }
+    ]
+  },
+  "pair_syna_synb": {
+    "mode": "pair",
+    "fund_a": "SYNA",
+    "fund_b": "SYNB",
+    "start": "2026-10-29",
+    "end": "2026-11-03",
+    "rows": [
+      {
+        "asof": "2026-10-29",
+        "as_of_date_a": "2026-10-29",
+        "as_of_date_b": "2026-10-29",
+        "overlap": "0.272500",
+        "n_common": 8,
+        "partial": false
+      },
+      {
+        "asof": "2026-10-30",
+        "as_of_date_a": "2026-10-30",
+        "as_of_date_b": "2026-10-30",
+        "overlap": "0.262500",
+        "n_common": 8,
+        "partial": false
+      },
+      {
+        "asof": "2026-10-31",
+        "as_of_date_a": "2026-10-30",
+        "as_of_date_b": "2026-10-30",
+        "overlap": "0.265500",
+        "n_common": 8,
+        "partial": false
+      },
+      {
+        "asof": "2026-11-01",
+        "as_of_date_a": "2026-10-30",
+        "as_of_date_b": "2026-10-30",
+        "overlap": "0.265500",
+        "n_common": 8,
+        "partial": false
+      },
+      {
+        "asof": "2026-11-02",
+        "as_of_date_a": "2026-11-02",
+        "as_of_date_b": "2026-11-02",
+        "overlap": "0.248400",
+        "n_common": 8,
+        "partial": false
+      },
+      {
+        "asof": "2026-11-03",
+        "as_of_date_a": "2026-11-03",
+        "as_of_date_b": "2026-11-02",
+        "overlap": "0.001000",
+        "n_common": 8,
+        "partial": false
+      }
+    ]
+  }
+}

@@ -1,9 +1,10 @@
 """Derived-aggregates export (FR-1.12, D9).
 
 Only aggregates leave this module: pairwise fund overlap, concentration
-metrics and sector breakdowns. No holdings rows, security names, identifiers
-or individual security weights are ever written, so the output can be shared
-even when a source's terms forbid redistributing its holdings.
+metrics, sector breakdowns and fund trend time series. No holdings rows,
+security names, identifiers or individual security weights are ever written,
+so the output can be shared even when a source's terms forbid redistributing
+its holdings.
 """
 
 from __future__ import annotations
@@ -17,6 +18,8 @@ import polars as pl
 from polars.datatypes import DataType, DataTypeClass
 
 from etfh import analytics
+from etfh.asof import cutoff_utc
+from etfh.trends import fund_trends
 
 __all__ = ["export_aggregates"]
 
@@ -36,6 +39,17 @@ _BREAKDOWN_SCHEMA: dict[str, DataTypeClass | DataType] = {
     "weight": pl.Float64,
 }
 
+_TRENDS_SCHEMA: dict[str, DataTypeClass | DataType] = {
+    "fund": pl.String,
+    "asof": pl.Date,
+    "as_of_date": pl.Date,
+    "n_holdings": pl.Int64,
+    "top10_weight": pl.Float64,
+    "hhi": pl.Float64,
+    "turnover": pl.Float64,
+    "partial": pl.Boolean,
+}
+
 
 def export_aggregates(
     con: duckdb.DuckDBPyConnection,
@@ -43,12 +57,19 @@ def export_aggregates(
     *,
     asof: date,
     funds: Sequence[str] | None = None,
+    trend_start: date | None = None,
 ) -> list[Path]:
-    """Write ``overlap_matrix.csv``, ``concentration.csv`` and ``sector_breakdown.csv``.
+    """Write the aggregate CSVs, including the fund trend series.
 
-    ``funds`` defaults to every fund in the database; the input order is kept
-    in the overlap matrix. The sector breakdown carries only the fund, the
-    selected as-of date, the sector key and the sector's summed weight.
+    Writes ``overlap_matrix.csv``, ``concentration.csv``,
+    ``sector_breakdown.csv`` and ``trends.csv``. ``funds`` defaults to every
+    fund in the database; the input order is kept in the overlap matrix. The
+    sector breakdown carries only the fund, the selected as-of date, the sector
+    key and the sector's summed weight. ``trends.csv`` carries one row per fund
+    and calendar as-of date from ``trend_start`` (default: the earliest
+    portfolio date visible by ``asof``) through ``asof``, with the concentration
+    metrics and turnover described in :mod:`etfh.trends`; partial lists stay
+    flagged and are never mixed into turnover.
     """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -87,4 +108,50 @@ def export_aggregates(
         breakdown = breakdown.sort(["fund", "weight"], descending=[False, True])
     breakdown_path = out_dir / "sector_breakdown.csv"
     breakdown.write_csv(breakdown_path)
-    return [matrix_path, concentration_path, breakdown_path]
+    trends_path = out_dir / "trends.csv"
+    _export_trends(con, trends_path, asof, fund_list, trend_start)
+    return [matrix_path, concentration_path, breakdown_path, trends_path]
+
+
+def _trend_start(con: duckdb.DuckDBPyConnection, asof: date) -> date | None:
+    row = con.execute(
+        "SELECT min(as_of_date) FROM holdings WHERE known_at < ?",
+        [cutoff_utc(asof)],
+    ).fetchone()
+    if row is None or row[0] is None:
+        return None
+    value = row[0]
+    return value if isinstance(value, date) else None
+
+
+def _export_trends(
+    con: duckdb.DuckDBPyConnection,
+    path: Path,
+    asof: date,
+    funds: Sequence[str],
+    trend_start: date | None,
+) -> None:
+    start = trend_start if trend_start is not None else _trend_start(con, asof)
+    if start is None or start > asof:
+        pl.DataFrame(schema=_TRENDS_SCHEMA).write_csv(path)
+        return
+    rows: list[dict[str, object]] = []
+    for fund in funds:
+        series = fund_trends(con, fund, start, asof)
+        for row in series.iter_rows(named=True):
+            rows.append(
+                {
+                    "fund": fund,
+                    "asof": row["asof"],
+                    "as_of_date": row["as_of_date"],
+                    "n_holdings": row["n_holdings"],
+                    "top10_weight": row["top10_weight"],
+                    "hhi": row["hhi"],
+                    "turnover": row["turnover"],
+                    "partial": row["partial"],
+                }
+            )
+    trends = pl.DataFrame(rows, schema=_TRENDS_SCHEMA)
+    if trends.height:
+        trends = trends.sort(["fund", "asof"])
+    trends.write_csv(path)

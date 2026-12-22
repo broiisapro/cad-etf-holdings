@@ -607,13 +607,19 @@ def test_export_command_writes_aggregates_only(fixture_build: Path, tmp_path: Pa
     assert str(out_dir / "overlap_matrix.csv") in result.output
     assert str(out_dir / "concentration.csv") in result.output
     assert str(out_dir / "sector_breakdown.csv") in result.output
+    assert str(out_dir / "trends.csv") in result.output
     import polars as pl
 
     concentration = pl.read_csv(out_dir / "concentration.csv")
     assert concentration["fund"].to_list() == ["SYNA", "SYNB"]
     text = "".join(
         (out_dir / name).read_text(encoding="utf-8")
-        for name in ("overlap_matrix.csv", "concentration.csv", "sector_breakdown.csv")
+        for name in (
+            "overlap_matrix.csv",
+            "concentration.csv",
+            "sector_breakdown.csv",
+            "trends.csv",
+        )
     )
     assert "Quarrystone" not in text
     assert "ISIN:" not in text
