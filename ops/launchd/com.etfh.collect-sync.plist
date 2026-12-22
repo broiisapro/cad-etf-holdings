@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Scheduled data-repository sync for cad-etf-holdings (D77, D92).
+
+  This file is a template: __REPO__ is the absolute path of the repository
+  checkout, __HOME__ is the installing user's home directory and
+  __DATA_CHECKOUT__ is the local clone of the private data repository. Install
+  it with ops/install_launchd.sh in sync mode (the mode flag is shown in
+  ProgramArguments) to substitute the placeholders, write the result to
+  ~/Library/LaunchAgents/com.etfh.collect.plist and print the launchctl bootstrap
+  command. It uses the same LaunchAgent label as collect mode, so loading it
+  replaces the local collection job.
+
+  launchd runs ops/collect_guard.sh in sync mode every 30 minutes and at login;
+  the guard runs ops/sync_from_data_repo.sh at most once per local day (first
+  chance after 18:00, or immediately after a missed day, D64), so a sleeping or
+  restarted laptop still consumes what Actions collected. The job's stdout and
+  stderr go to ~/Library/Logs/etfh/.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.etfh.collect</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>__REPO__/ops/collect_guard.sh</string>
+        <string>--mode</string>
+        <string>sync</string>
+        <string>__DATA_CHECKOUT__</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>__REPO__</string>
+    <key>StartInterval</key>
+    <integer>1800</integer>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>__HOME__/Library/Logs/etfh/collect.log</string>
+    <key>StandardErrorPath</key>
+    <string>__HOME__/Library/Logs/etfh/collect.err.log</string>
+</dict>
+</plist>
