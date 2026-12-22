@@ -1126,7 +1126,9 @@ def event_study(
     adds events from consecutive quarterly disclosure lists (dated by the
     disclosure's known date; the trade happened somewhere in the quarter) and
     the printed summary and ``summary.json`` report daily and quarterly events
-    separately under ``by_source_kind`` - they are never pooled.
+    separately under ``by_source_kind`` - they are never pooled. Each kind also
+    carries the seeded placebo baseline and addition-size (``weight_after``)
+    tercile buckets; every number stays an aggregate.
     """
     if not 0.0 < min_weight <= 1.0:
         typer.echo("error: --min-weight must be a fraction in (0, 1]", err=True)
@@ -1704,6 +1706,51 @@ def _event_study_report(result: EventStudyResult) -> str:
                 f"  CAR{label}: mean {mean_car:+.4f} t={t_text} "
                 f"bootstrap 95% CI {ci} n={stats.get('n', 0)}"
             )
+        placebo = section.get("placebo")
+        if isinstance(placebo, dict):
+            for label, stats in placebo.get("windows", {}).items():
+                mean_car = stats.get("mean_car")
+                if stats.get("n_pseudo", 0) == 0 or mean_car is None:
+                    continue
+                real = stats.get("real_mean_car")
+                real_text = "n/a" if real is None else f"{real:+.4f}"
+                p05, p95 = stats.get("p05"), stats.get("p95")
+                spread = "n/a" if p05 is None or p95 is None else f"[{p05:+.4f}, {p95:+.4f}]"
+                percentile = stats.get("real_percentile")
+                p_text = "n/a" if percentile is None else f"{percentile:.3f}"
+                empirical = stats.get("empirical_p")
+                e_text = "n/a" if empirical is None else f"{empirical:.3f}"
+                lines.append(
+                    f"  placebo CAR{label}: mean {mean_car:+.4f} p05..p95 {spread} "
+                    f"real {real_text} percentile {p_text} upper-tail p {e_text} "
+                    f"(n={stats.get('n_pseudo', 0)} pseudo-events)"
+                )
+        buckets = section.get("size_buckets")
+        if isinstance(buckets, dict):
+            for bucket in ("small", "medium", "large"):
+                bucket_stats = buckets.get(bucket)
+                if not isinstance(bucket_stats, dict) or bucket_stats.get("n_used", 0) == 0:
+                    continue
+                low_weight = bucket_stats.get("weight_min")
+                high_weight = bucket_stats.get("weight_max")
+                weights = (
+                    "n/a"
+                    if low_weight is None or high_weight is None
+                    else f"{low_weight:.4f}-{high_weight:.4f}"
+                )
+                for label, stats in bucket_stats.get("windows", {}).items():
+                    mean_car = stats.get("mean_car")
+                    if mean_car is None:
+                        continue
+                    t_stat = stats.get("t_stat")
+                    low = stats.get("ci_low")
+                    high = stats.get("ci_high")
+                    ci = "n/a" if low is None or high is None else f"[{low:+.4f}, {high:+.4f}]"
+                    t_text = "n/a" if t_stat is None else f"{t_stat:+.2f}"
+                    lines.append(
+                        f"  size {bucket} (w {weights}) CAR{label}: mean {mean_car:+.4f} "
+                        f"t={t_text} bootstrap 95% CI {ci} n={stats.get('n', 0)}"
+                    )
     return "\n".join(lines)
 
 
