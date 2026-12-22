@@ -244,8 +244,9 @@ GLOBALX_RULES = replace(
     partial_section_pattern=r"^top\s+\d+\s+holdings\b",
     stated_total_applies_to_partial=False,
     section_end_patterns=(
-        r"^top\s+\d+\s+securities\b",
-        r"^the\s+summary\s+of\s+investment\b",
+        r"^top\s+(?:\d+\s+)?securit(?:y|ies)\b",
+        # Some documents lose the spaces of this footer in extraction.
+        r"^the\s*summar(?:y|ies)\s*of\s*investment",
     ),
     ignored_segment_patterns=(
         r"^\$\s*[\d,]+",
@@ -256,7 +257,9 @@ GLOBALX_RULES = replace(
         r"\s*\(notional\s+value\s+[^)]*\)(?:\(\d+\))?",
     ),
     total_patterns=(
-        r"\$\s*[\d,]+\s+([<>]?\s*-?\d[\d\s.,]*\s*%)",
+        # Some documents print the amount with a gap after its first digits
+        # ("$ 5 ,489,487,478 100.00%"), so spaces are allowed inside it.
+        r"\$[ \t]*\d[\d, \t]*[ \t]([<>]?[ \t]*-?\d{1,3}(?:\.\d+)?[ \t]*%)",
         *DEFAULT_RULES.total_patterns,
     ),
     # A complete "Top Holdings" list holds gross assets and stops short of the
