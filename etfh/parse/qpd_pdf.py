@@ -237,9 +237,20 @@ VANGUARD_RULES = replace(
     ),
 )
 
+# Global X prints an asset mix, a sector mix and then the holdings, each with a
+# right-aligned percent column. A long name wraps above the line that carries
+# its weight, a fund that holds one leveraged or hedged position prints it
+# above 100%, and "Long Positions"/"Short Positions" are captions, not sectors.
+# The swap-based funds add a second list with the *index* constituents ("Top 25
+# Securities", "Top Securities", "Top Security"); the fund does not hold those,
+# so the section ends there.
 GLOBALX_RULES = replace(
     DEFAULT_RULES,
     name="globalx_ca",
+    wrapped_names=True,
+    max_weight_percent=200.0,
+    sector_grouping=False,
+    line_tolerance=2.5,
     section_start_patterns=(r"^top\s+(?:\d+\s+)?holdings\b",),
     partial_section_pattern=r"^top\s+\d+\s+holdings\b",
     stated_total_applies_to_partial=False,
@@ -248,13 +259,19 @@ GLOBALX_RULES = replace(
         # Some documents lose the spaces of this footer in extraction.
         r"^the\s*summar(?:y|ies)\s*of\s*investment",
     ),
+    skip_patterns=(
+        r"^(?:long|short)\s+positions$",
+        r"^\*",
+        r"^\(\d+\)",
+        *DEFAULT_RULES.skip_patterns,
+    ),
     ignored_segment_patterns=(
         r"^\$\s*[\d,]+",
         r"^\(notional\b",
     ),
     name_cleanup_patterns=(
-        r"\s*\(notional\s+value\s*$",
-        r"\s*\(notional\s+value\s+[^)]*\)(?:\(\d+\))?",
+        r"\s*\((?:net\s+)?notional\s+value\s*$",
+        r"\s*\((?:net\s+)?notional\s+value\s+[^)]*\)(?:\s*\(\d+\))?",
     ),
     total_patterns=(
         # Some documents print the amount with a gap after its first digits
@@ -263,9 +280,11 @@ GLOBALX_RULES = replace(
         *DEFAULT_RULES.total_patterns,
     ),
     # A complete "Top Holdings" list holds gross assets and stops short of the
-    # balancing line the asset mix prints above it, so the two only agree once
-    # that line is carried too (older and current quarters alike).
+    # lines only the asset mix prints above it, so the two only agree once
+    # those are carried too (older and current quarters alike).
     balance_line_patterns=(
+        r"^(?P<name>currency\s+forward\s+hedge)\b[^\n]*?"
+        r"(?P<value>\(?\s*-?\d[\d,.]*\s*%\)?)\s*$",
         r"^(?P<name>other\s+assets?\s+less\s+liabilities)\b[^\n]*?"
         r"(?P<value>\(?\s*-?\d[\d,.]*\s*%\)?)\s*$",
     ),
