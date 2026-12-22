@@ -22,7 +22,7 @@ from etfh.registry import Fund, Source, load_sources
 from etfh.storage import RawStore
 from etfh.types import RawFile
 
-__all__ = ["COLLECTORS", "EvolveCollector"]
+__all__ = ["COLLECTORS", "EvolveCollector", "holdings_date_from_page", "holdings_file_ticker"]
 
 _SOURCE_ID = "evolve_daily"
 _FILE_URL = "https://evolveetfs.com/wp-content/uploads/holdings/{ticker}.csv"
@@ -34,21 +34,53 @@ _HOLDINGS_DATE = re.compile(
     r"Holdings\s+As at\s+([A-Za-z]+ \d{1,2},\s*\d{4})",
     re.IGNORECASE,
 )
+_HOLDINGS_TABLE_DATE = re.compile(
+    r"<p\b[^>]*>\s*As at\s+([A-Za-z]+ \d{1,2},\s*\d{4})\s*</p>\s*"
+    r"<table\b[^>]*\bid=[\"']portfolio-holdings[\"']",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def holdings_file_ticker(fund: Fund) -> str:
+    """The fund's published holdings-file stem (and product-page slug base).
+
+    Evolve names a fund's CSV and product page after the product ticker, which
+    differs from the listed class ticker for USD-only funds (``HISU.U`` ->
+    ``HISU.csv`` and ``/product/hisu``); such a fund records the published stem
+    in ``evolve_file_ticker``.
+    """
+    return fund.params.get("evolve_file_ticker") or fund.ticker.upper()
+
+
+def _date_from_phrase(candidate: str) -> date | None:
+    normalized = re.sub(r"\s+", " ", candidate).strip()
+    for fmt in _DATE_FORMATS:
+        try:
+            return datetime.strptime(normalized, fmt).date()  # noqa: DTZ007
+        except ValueError:
+            continue
+    return None
 
 
 def holdings_date_from_page(html: str) -> date | None:
-    """Extract the holdings as-of date stated on an Evolve fund page."""
+    """Extract the holdings as-of date stated on an Evolve fund page.
+
+    Older pages say "Holdings As at <date>"; the current product template puts
+    "As at <date>" in the paragraph immediately before the
+    ``portfolio-holdings`` table. The explicit holdings-table date is checked
+    first so the NAV or distribution "As at" dates can never be mistaken for
+    the holdings date.
+    """
+    table_match = _HOLDINGS_TABLE_DATE.search(html)
+    if table_match is not None:
+        parsed = _date_from_phrase(table_match.group(1))
+        if parsed is not None:
+            return parsed
     text = _TAGS.sub(" ", html)
     match = _HOLDINGS_DATE.search(text)
     if match is None:
         return None
-    candidate = re.sub(r"\s+", " ", match.group(1)).strip()
-    for fmt in _DATE_FORMATS:
-        try:
-            return datetime.strptime(candidate, fmt).date()  # noqa: DTZ007
-        except ValueError:
-            continue
-    return None
+    return _date_from_phrase(match.group(1))
 
 
 class EvolveCollector:
@@ -72,15 +104,16 @@ class EvolveCollector:
     ) -> list[RawFile]:
         """Fetch the page's holdings date, then the CSV it links to."""
         source = self._resolve_source(fund)
-        page_url = _PAGE_URL.format(slug=fund.ticker.lower())
-        file_url = _FILE_URL.format(ticker=fund.ticker.upper())
+        stem = holdings_file_ticker(fund)
+        page_url = _PAGE_URL.format(slug=stem.lower())
+        file_url = _FILE_URL.format(ticker=stem)
         page = self._get(client, source, page_url, fund)
         as_of_hint = holdings_date_from_page(page.text)
         if as_of_hint is None:
             raise CollectError(
                 self.source_id,
                 fund,
-                f"no 'Holdings As at' date found on {page_url}",
+                f"no holdings 'As at' date found on {page_url}",
             )
         etag, last_modified = _conditional_headers(store, self.source_id, fund.ticker)
         file_response = self._get(

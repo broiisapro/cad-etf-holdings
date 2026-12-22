@@ -11,7 +11,12 @@ from pathlib import Path
 import httpx
 import pytest
 
-from etfh.collect.evolve import COLLECTORS, EvolveCollector, holdings_date_from_page
+from etfh.collect.evolve import (
+    COLLECTORS,
+    EvolveCollector,
+    holdings_date_from_page,
+    holdings_file_ticker,
+)
 from etfh.collect.registry import CollectError, collector_for
 from etfh.http import PoliteClient
 from etfh.parse.evolve import EvolveParser
@@ -128,7 +133,7 @@ def test_page_without_holdings_date_is_collect_error(tmp_path: Path, fake_clock:
     html = b"<html><body><h4>Holdings</h4></body></html>"
     with (
         _client(_handler(page_body=html), fake_clock) as client,
-        pytest.raises(CollectError, match="no 'Holdings As at' date"),
+        pytest.raises(CollectError, match="no holdings 'As at' date"),
     ):
         collector.fetch(_fund(), date(2026, 10, 17), client, store)
 
@@ -246,6 +251,44 @@ def test_non_csv_content_type_is_collect_error(tmp_path: Path, fake_clock: FakeC
 def test_holdings_date_from_page_prefers_the_holdings_date() -> None:
     assert holdings_date_from_page(PAGE_BYTES.decode("utf-8")) == date(2026, 10, 7)
     assert holdings_date_from_page("<p>no dates here</p>") is None
+
+
+def test_holdings_date_from_page_reads_the_redesigned_holdings_table_date() -> None:
+    page = (FIXTURE_DIR / "lookalike_page_redesign.html").read_text(encoding="utf-8")
+    # The decoy NAV "As at October 10" must not win over the holdings table date.
+    assert holdings_date_from_page(page) == date(2026, 10, 7)
+
+
+def test_fund_file_ticker_parameter_sets_the_published_csv_stem(
+    tmp_path: Path, fake_clock: FakeClock
+) -> None:
+    fund = _fund(ticker="EVLK.U", params={"evolve_file_ticker": "EVLK"})
+    assert holdings_file_ticker(fund) == "EVLK"
+    assert holdings_file_ticker(_fund()) == "EVLK"
+    store = RawStore(tmp_path / "raw")
+    collector = _collector(_source())
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/robots.txt":
+            return httpx.Response(404)
+        requests.append(request)
+        if request.url.path == "/product/evlk":
+            return httpx.Response(200, content=PAGE_BYTES, headers={"content-type": "text/html"})
+        if request.url.path == "/wp-content/uploads/holdings/EVLK.csv":
+            return httpx.Response(
+                200, content=CSV_BYTES, headers={"content-type": "text/csv; charset=utf-8"}
+            )
+        return httpx.Response(404)
+
+    with _client(handler, fake_clock) as client:
+        raws = collector.fetch(fund, date(2026, 10, 17), client, store)
+    assert len(raws) == 1
+    assert raws[0].fund_ticker == "EVLK.U"
+    assert [request.url.path for request in requests] == [
+        "/product/evlk",
+        "/wp-content/uploads/holdings/EVLK.csv",
+    ]
 
 
 def test_discovered_by_the_collector_registry() -> None:
