@@ -12,7 +12,7 @@ from pathlib import Path
 from tests._dashboard_helpers import REPO_ROOT
 
 IMAGE_DIR = REPO_ROOT / "docs" / "img"
-IMAGES = ("fund.png", "heatmap.png", "overlap.png", "week.png")
+IMAGES = ("fund.png", "heatmap.png", "overlap.png", "owners.png", "trends.png", "week.png")
 MAX_BYTES = 400 * 1024
 SCRIPT = REPO_ROOT / "scripts" / "make_screenshots.py"
 
@@ -39,6 +39,10 @@ def test_screenshot_script_runs_the_synthetic_demo() -> None:
     assert 'environment.pop("ETFH_DB", None)' in source
     assert 'out_dir / "week.png"' in source
     assert '"This week"' in source
+    assert 'out_dir / "owners.png"' in source
+    assert '"Owners"' in source
+    assert 'out_dir / "trends.png"' in source
+    assert '"Trends"' in source
 
 
 def test_readme_references_the_week_tab_screenshot() -> None:
