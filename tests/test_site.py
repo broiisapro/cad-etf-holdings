@@ -422,7 +422,7 @@ def test_stale_week_files_are_removed(tmp_path: Path) -> None:
 def test_rejects_other_schema_versions_and_empty_input(tmp_path: Path) -> None:
     document = load_digests()[0]
     with pytest.raises(ValueError, match="schema_version"):
-        render_site([{**document, "schema_version": 2}], tmp_path)
+        render_site([{**document, "schema_version": 3}], tmp_path)
     with pytest.raises(ValueError, match="schema_version"):
         render_site([{**document, "schema_version": True}], tmp_path)
     with pytest.raises(ValueError, match="at least one"):
