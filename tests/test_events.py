@@ -46,6 +46,7 @@ _EXPECTED_SCHEMA = {
     "weight_after": pl.Float64,
     "delta": pl.Float64,
     "source_kind": pl.String,
+    "window_note": pl.String,
 }
 
 
@@ -86,6 +87,7 @@ def test_add_is_absent_from_the_previous_portfolio() -> None:
     assert row["weight_after"] == 0.2
     assert row["delta"] == pytest.approx(0.2)
     assert row["source_kind"] == "daily"
+    assert row["window_note"] is None
 
 
 def test_increase_needs_the_weight_change_threshold() -> None:
@@ -429,10 +431,16 @@ def test_quarterly_mode_adds_only_relative_to_the_previous_quarterly_list() -> N
     row = quarterly.row(0, named=True)
     assert row["event_type"] == "add"
     assert row["portfolio_date"] == Q2
+    assert row["known_date"] == date(2026, 10, 1)
+    assert row["weight_before"] == 0.0
     assert row["weight_after"] == pytest.approx(0.15)
+    assert isinstance(row["window_note"], str)
+    assert "quarter" in row["window_note"]
+    assert "somewhere" in row["window_note"]
     # The daily chain is unchanged and never compares against quarterly rows.
     daily = events.filter(pl.col("source_kind") == "daily")
     assert daily["security_id"].to_list() == ["ISIN:Z"]
+    assert daily["window_note"].null_count() == daily.height
 
 
 def test_quarterly_only_fund_has_no_events_without_a_previous_list() -> None:
@@ -451,6 +459,78 @@ def test_quarterly_only_fund_has_no_events_without_a_previous_list() -> None:
         assert large_additions(con, include_quarterly=True).is_empty()
     finally:
         con.close()
+
+
+def test_quarterly_event_known_date_uses_the_local_disclosure_date() -> None:
+    con = make_con(
+        [
+            portfolio(
+                "QFUND",
+                Q1,
+                datetime(2026, 7, 2, 15, 0, tzinfo=UTC),
+                [holding("ISIN:A", 0.6), holding("ISIN:X", 0.2)],
+                source_id="quarterly",
+            ),
+            portfolio(
+                "QFUND",
+                Q2,
+                # 02:00Z on 2 October is still 1 October in Toronto.
+                datetime(2026, 10, 2, 2, 0, tzinfo=UTC),
+                [holding("ISIN:A", 0.6), holding("ISIN:Y", 0.2)],
+                source_id="quarterly",
+            ),
+        ]
+    )
+    try:
+        events = large_additions(con, include_quarterly=True)
+    finally:
+        con.close()
+
+    assert events.height == 1
+    row = events.row(0, named=True)
+    assert row["security_id"] == "ISIN:Y"
+    assert row["known_date"] == date(2026, 10, 1)
+    assert row["source_kind"] == "quarterly"
+    assert "quarter" in row["window_note"]
+
+
+def test_quarterly_republish_compares_with_the_version_it_replaces() -> None:
+    first = [holding("ISIN:A", 0.6), holding("ISIN:X", 0.2)]
+    con = make_con(
+        [
+            portfolio(
+                "QFUND",
+                Q1,
+                datetime(2026, 7, 2, 15, 0, tzinfo=UTC),
+                first,
+                source_id="quarterly",
+            ),
+            portfolio(
+                "QFUND",
+                Q2,
+                datetime(2026, 10, 1, 15, 0, tzinfo=UTC),
+                [holding("ISIN:A", 0.6), holding("ISIN:Y", 0.2)],
+                source_id="quarterly",
+            ),
+            # Same list republished: Y is not an addition again.
+            portfolio(
+                "QFUND",
+                Q2,
+                datetime(2026, 10, 3, 15, 0, tzinfo=UTC),
+                [holding("ISIN:A", 0.6), holding("ISIN:Y", 0.2)],
+                source_id="quarterly",
+                file_version=2,
+            ),
+        ]
+    )
+    try:
+        events = large_additions(con, include_quarterly=True)
+    finally:
+        con.close()
+
+    assert events.height == 1
+    assert events["security_id"].to_list() == ["ISIN:Y"]
+    assert events["known_date"].to_list() == [date(2026, 10, 1)]
 
 
 # --------------------------------------------------------------------------- #

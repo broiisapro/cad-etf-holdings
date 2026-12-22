@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from datetime import UTC, date, datetime
+from pathlib import Path
 from typing import Any
 
 import duckdb
@@ -128,9 +129,14 @@ def make_con(
     portfolios: list[dict[str, Any]],
     *,
     sources: list[tuple[str, str, str, str]] | None = None,
+    path: Path | None = None,
 ) -> duckdb.DuckDBPyConnection:
-    """A database with ``file_versions``, ``sources`` and ``holdings`` seeded."""
-    con = duckdb.connect(":memory:")
+    """A database with ``file_versions``, ``sources`` and ``holdings`` seeded.
+
+    ``path`` keeps the database on disk (for CLI tests); by default it is
+    in-memory.
+    """
+    con = duckdb.connect(str(path) if path is not None else ":memory:")
     for ddl in (DDL_FILE_VERSIONS, DDL_SOURCES, DDL_HOLDINGS):
         con.execute(ddl)
 

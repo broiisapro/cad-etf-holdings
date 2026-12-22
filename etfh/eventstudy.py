@@ -62,6 +62,20 @@ Duplicates
     one is counted under the ``duplicate`` skip reason. This is why
     ``n_used`` can be below ``n_events`` even when prices are complete.
 
+Source kinds
+    Daily events (``source_kind = "daily"``) and quarterly-disclosure events
+    (``source_kind = "quarterly"``) are measured and reported **separately**
+    and never pooled: each kind has its own ``n_events``, ``n_used``,
+    ``skipped`` and ``windows`` block under ``summary["by_source_kind"]``,
+    duplicate collapse applies within one kind only, ``car_by_day`` carries a
+    ``source_kind`` column, and ``per_event`` carries the event's kind. The
+    top-level ``windows`` mirrors the single active kind when only one kind has
+    events and is null when both kinds do; the top-level counters are totals
+    for accounting only. Quarterly events are dated by the disclosure's
+    ``known_date``, so day 0 is the first trading day the market could know
+    about the quarterly list; the trade itself happened somewhere in the
+    quarter (see the event's ``window_note``).
+
 Skips
     Events that cannot be measured are counted, never silently dropped. The
     reasons are ``no_symbol`` (``symbol_for`` returned ``None``), ``no_prices``
@@ -111,6 +125,7 @@ __all__ = [
     "EVENT_COLUMNS",
     "MIN_ESTIMATION_DAYS",
     "SKIP_REASONS",
+    "SOURCE_KINDS",
     "SUB_WINDOWS",
     "EventStudyResult",
     "PriceSource",
@@ -141,6 +156,9 @@ SKIP_REASONS: tuple[str, ...] = (
     "duplicate",
 )
 
+#: Source kinds measured separately, in reporting order.
+SOURCE_KINDS: tuple[str, ...] = ("daily", "quarterly")
+
 #: Columns :func:`run_event_study` reads from the events frame (interfaces §5).
 EVENT_COLUMNS: tuple[str, ...] = (
     "fund_ticker",
@@ -151,6 +169,7 @@ EVENT_COLUMNS: tuple[str, ...] = (
     "event_type",
     "portfolio_date",
     "known_date",
+    "source_kind",
 )
 
 #: Calendar padding around the event dates when prices are fetched: enough to
@@ -175,17 +194,23 @@ _METHOD_TEXT = (
 )
 
 _NOTES: tuple[str, ...] = (
-    "Events sharing a resolved symbol and day 0 across funds are one "
-    "observation: the first in (known_date, fund_ticker, security_id) order is "
-    "kept and the rest are counted as 'duplicate'.",
+    "Within one source kind, events sharing a resolved symbol and day 0 "
+    "across funds are one observation: the first in "
+    "(known_date, fund_ticker, security_id) order is kept and the rest are "
+    "counted as 'duplicate'.",
     "Events that cannot be measured are counted by the first failing check: "
     "no_symbol, window_incomplete, duplicate, no_prices, short_estimation; an "
     "event without a known_date is window_incomplete. n_events always equals "
-    "n_used plus the sum of the skip counts.",
+    "n_used plus the sum of the skip counts, per source kind and in total.",
     "Sub-windows are reported only when they fit entirely inside the "
     "requested window and are never clipped.",
+    "Daily and quarterly events are measured and reported separately in "
+    "by_source_kind and never pooled; top-level windows mirrors the single "
+    "active kind and is null when both kinds have events.",
     "The bootstrap interval describes sampling noise in a small "
     "cross-section; it is not a hypothesis test.",
+    "Quarterly events are dated by the disclosure's known_date; the trade "
+    "happened somewhere in the quarter before that disclosure.",
 )
 
 _DISCLAIMER = (
@@ -212,6 +237,7 @@ _PER_EVENT_SCHEMA: dict[str, Any] = {
     "car_0_1": pl.Float64,
     "car_0_5": pl.Float64,
     "car_m5_5": pl.Float64,
+    "source_kind": pl.String,
 }
 
 _CAR_BY_DAY_SCHEMA: dict[str, Any] = {
@@ -219,6 +245,7 @@ _CAR_BY_DAY_SCHEMA: dict[str, Any] = {
     "mean_ar": pl.Float64,
     "mean_car": pl.Float64,
     "n": pl.Int64,
+    "source_kind": pl.String,
 }
 
 _CAR_COLUMNS: dict[str, str] = {
@@ -274,6 +301,7 @@ class _Event:
     event_type: str
     portfolio_date: date
     known_date: date
+    source_kind: str
 
 
 @dataclass(frozen=True)
@@ -328,13 +356,16 @@ def run_event_study(
     """Measure abnormal returns around each event.
 
     See the module docstring for the method. ``events`` must carry the columns
-    of interfaces §5 (``EVENT_COLUMNS`` are the ones read here); extra columns
-    such as weights are ignored. Raises ``ValueError`` when the events frame is
-    missing columns or when the benchmark has no prices at all, because neither
-    can be turned into a counted per-event skip.
+    of interfaces §5 (``EVENT_COLUMNS`` are the ones read here, including
+    ``source_kind``); extra columns such as weights or ``window_note`` are
+    ignored. Raises ``ValueError`` when the events frame is missing columns,
+    carries an unknown ``source_kind``, or when the benchmark has no prices at
+    all, because none of those can be turned into a counted per-event skip.
 
-    Every other reason an event cannot be measured is counted in
-    ``summary["skipped"]``; nothing is dropped silently.
+    Every other reason an event cannot be measured is counted per source kind
+    in ``summary["by_source_kind"][kind]["skipped"]`` (and summed in the
+    top-level accounting fields); nothing is dropped silently. Daily and
+    quarterly events are measured separately and never pooled.
     """
     _validate_arguments(window, estimation, model, bootstrap)
     fitted = [
@@ -342,13 +373,18 @@ def run_event_study(
         for label, low, high in SUB_WINDOWS
         if window[0] <= low and high <= window[1]
     ]
-    n_events = events.height
-    skipped = dict.fromkeys(SKIP_REASONS, 0)
+    skipped_by_kind: dict[str, dict[str, int]] = {
+        kind: dict.fromkeys(SKIP_REASONS, 0) for kind in SOURCE_KINDS
+    }
+
+    dated, undated_by_kind, n_events_by_kind = _ordered_events(events)
+    for kind in SOURCE_KINDS:
+        skipped_by_kind[kind]["window_incomplete"] += undated_by_kind[kind]
 
     def empty() -> EventStudyResult:
         return _empty_result(
-            n_events=n_events,
-            skipped=skipped,
+            n_events_by_kind=n_events_by_kind,
+            skipped_by_kind=skipped_by_kind,
             model=model,
             benchmark=benchmark,
             window=window,
@@ -358,121 +394,148 @@ def run_event_study(
             fitted=fitted,
         )
 
-    dated, undated = _ordered_events(events)
-    skipped["window_incomplete"] += undated
-
-    candidates: list[tuple[_Event, str]] = []
+    candidates_by_kind: dict[str, list[tuple[_Event, str]]] = {kind: [] for kind in SOURCE_KINDS}
     for event in dated:
         symbol = symbol_for(event.security_id, event.security_ticker, event.exchange)
         if symbol is None:
-            skipped["no_symbol"] += 1
+            skipped_by_kind[event.source_kind]["no_symbol"] += 1
             continue
-        candidates.append((event, symbol))
+        candidates_by_kind[event.source_kind].append((event, symbol))
 
-    if not candidates:
+    all_candidates = [pair for kind in SOURCE_KINDS for pair in candidates_by_kind[kind]]
+    if not all_candidates:
         return empty()
 
-    start = min(event.known_date for event, _ in candidates) - _PAD_BEFORE
-    end = max(event.known_date for event, _ in candidates) + _PAD_AFTER
-    symbols = sorted({benchmark, *(symbol for _, symbol in candidates)})
+    start = min(event.known_date for event, _ in all_candidates) - _PAD_BEFORE
+    end = max(event.known_date for event, _ in all_candidates) + _PAD_AFTER
+    symbols = sorted({benchmark, *(symbol for _, symbol in all_candidates)})
     frame = _price_rows(prices.daily_closes(symbols, start, end))
     grid = _build_grid(frame, benchmark)
     closes_by_symbol = _closes_by_symbol(frame, symbols)
 
-    seen: set[tuple[str, date]] = set()
     series_cache: dict[str, _Series | None] = {}
-    used: list[_UsedEvent] = []
+    used_by_kind: dict[str, list[_UsedEvent]] = {kind: [] for kind in SOURCE_KINDS}
 
     def symbol_series(symbol: str) -> _Series | None:
         if symbol not in series_cache:
             series_cache[symbol] = _series(closes_by_symbol.get(symbol), grid)
         return series_cache[symbol]
 
-    for event, symbol in candidates:
-        event_day = grid.first_on_or_after(event.known_date)
-        if event_day is None or (event_day - event.known_date).days > MAX_DAY0_LAG:
-            skipped["window_incomplete"] += 1
-            continue
-        day0 = grid.index[event_day]
-        first = day0 + window[0]
-        last = day0 + window[1]
-        if first < 1 or last >= len(grid.dates):
-            skipped["window_incomplete"] += 1
-            continue
-
-        key = (symbol, event_day)
-        if key in seen:
-            skipped["duplicate"] += 1
-            continue
-        seen.add(key)
-
-        if any(grid.returns[position] is None for position in range(first, last + 1)):
-            skipped["window_incomplete"] += 1
-            continue
-
-        series = symbol_series(symbol)
-        if series is None:
-            skipped["no_prices"] += 1
-            continue
-        if any(series.returns[position] is None for position in range(first, last + 1)):
-            skipped["no_prices"] += 1
-            continue
-
-        alpha: float | None = None
-        beta: float | None = None
-        estimation_days = 0
-        if model == "market_model":
-            pairs = _estimation_pairs(series, grid, day0, estimation)
-            estimate = _ols(pairs) if len(pairs) >= MIN_ESTIMATION_DAYS else None
-            if estimate is None:
-                skipped["short_estimation"] += 1
+    for kind in SOURCE_KINDS:
+        skipped = skipped_by_kind[kind]
+        used = used_by_kind[kind]
+        seen: set[tuple[str, date]] = set()
+        for event, symbol in candidates_by_kind[kind]:
+            event_day = grid.first_on_or_after(event.known_date)
+            if event_day is None or (event_day - event.known_date).days > MAX_DAY0_LAG:
+                skipped["window_incomplete"] += 1
                 continue
-            alpha, beta = estimate
-            estimation_days = len(pairs)
+            day0 = grid.index[event_day]
+            first = day0 + window[0]
+            last = day0 + window[1]
+            if first < 1 or last >= len(grid.dates):
+                skipped["window_incomplete"] += 1
+                continue
 
-        ars: list[float] = []
-        for position in range(first, last + 1):
-            security_return = series.returns[position]
-            benchmark_return = grid.returns[position]
-            if security_return is None or benchmark_return is None:
-                ars = []
-                break
+            key = (symbol, event_day)
+            if key in seen:
+                skipped["duplicate"] += 1
+                continue
+            seen.add(key)
+
+            if any(grid.returns[position] is None for position in range(first, last + 1)):
+                skipped["window_incomplete"] += 1
+                continue
+
+            series = symbol_series(symbol)
+            if series is None:
+                skipped["no_prices"] += 1
+                continue
+            if any(series.returns[position] is None for position in range(first, last + 1)):
+                skipped["no_prices"] += 1
+                continue
+
+            alpha: float | None = None
+            beta: float | None = None
+            estimation_days = 0
             if model == "market_model":
-                expected = _require(alpha) + _require(beta) * benchmark_return
-            else:
-                expected = benchmark_return
-            ars.append(security_return - expected)
-        if not ars:
-            skipped["window_incomplete"] += 1
-            continue
+                pairs = _estimation_pairs(series, grid, day0, estimation)
+                estimate = _ols(pairs) if len(pairs) >= MIN_ESTIMATION_DAYS else None
+                if estimate is None:
+                    skipped["short_estimation"] += 1
+                    continue
+                alpha, beta = estimate
+                estimation_days = len(pairs)
 
-        cars = {
-            label: sum(ars[low - window[0] : high - window[0] + 1]) for label, low, high in fitted
-        }
-        used.append(
-            _UsedEvent(
-                event=event,
-                symbol=symbol,
-                event_day=event_day,
-                alpha=alpha,
-                beta=beta,
-                estimation_days=estimation_days,
-                cars=cars,
-                ars=ars,
+            ars: list[float] = []
+            for position in range(first, last + 1):
+                security_return = series.returns[position]
+                benchmark_return = grid.returns[position]
+                if security_return is None or benchmark_return is None:
+                    ars = []
+                    break
+                if model == "market_model":
+                    expected = _require(alpha) + _require(beta) * benchmark_return
+                else:
+                    expected = benchmark_return
+                ars.append(security_return - expected)
+            if not ars:
+                skipped["window_incomplete"] += 1
+                continue
+
+            cars = {
+                label: sum(ars[low - window[0] : high - window[0] + 1])
+                for label, low, high in fitted
+            }
+            used.append(
+                _UsedEvent(
+                    event=event,
+                    symbol=symbol,
+                    event_day=event_day,
+                    alpha=alpha,
+                    beta=beta,
+                    estimation_days=estimation_days,
+                    cars=cars,
+                    ars=ars,
+                )
             )
-        )
 
-    if not used:
+    used_all = [entry for kind in SOURCE_KINDS for entry in used_by_kind[kind]]
+    if not used_all:
         return empty()
 
+    ordered_used = sorted(
+        used_all,
+        key=lambda entry: (
+            entry.event.known_date,
+            entry.event.fund_ticker,
+            entry.event.security_id,
+            entry.event.source_kind,
+        ),
+    )
+    car_frames = [
+        _car_by_day_frame(used_by_kind[kind], window, source_kind=kind)
+        for kind in SOURCE_KINDS
+        if used_by_kind[kind]
+    ]
+    car_by_day = pl.concat(car_frames) if car_frames else pl.DataFrame(schema=_CAR_BY_DAY_SCHEMA)
+    windows_by_kind = {
+        kind: (
+            _window_stats(used_by_kind[kind], fitted, bootstrap, seed)
+            if used_by_kind[kind]
+            else _empty_windows(fitted)
+        )
+        for kind in SOURCE_KINDS
+    }
+
     return EventStudyResult(
-        per_event=_per_event_frame(used),
-        car_by_day=_car_by_day_frame(used, window),
+        per_event=_per_event_frame(ordered_used),
+        car_by_day=car_by_day,
         summary=_summary(
-            n_events=n_events,
-            n_used=len(used),
-            skipped=skipped,
-            windows=_window_stats(used, fitted, bootstrap, seed),
+            n_events_by_kind=n_events_by_kind,
+            n_used_by_kind={kind: len(used_by_kind[kind]) for kind in SOURCE_KINDS},
+            skipped_by_kind=skipped_by_kind,
+            windows_by_kind=windows_by_kind,
             model=model,
             benchmark=benchmark,
             window=window,
@@ -530,28 +593,39 @@ def _validate_arguments(
         raise ValueError(f"bootstrap must be at least 1 resample, got {bootstrap}")
 
 
-def _ordered_events(events: pl.DataFrame) -> tuple[list[_Event], int]:
-    """Return the dated events in a deterministic order, plus the undated count."""
+def _ordered_events(
+    events: pl.DataFrame,
+) -> tuple[list[_Event], dict[str, int], dict[str, int]]:
+    """Return dated events in deterministic order, undated and total counts per kind."""
     missing = [column for column in EVENT_COLUMNS if column not in events.columns]
     if missing:
         raise ValueError(f"events frame is missing columns: {', '.join(missing)}")
     for column in ("portfolio_date", "known_date"):
         if events.schema[column] != pl.Date:
             raise ValueError(f"events frame column {column!r} must be Date")
+    if events.height:
+        invalid = events.filter(
+            pl.col("source_kind").is_null() | ~pl.col("source_kind").is_in(list(SOURCE_KINDS))
+        )
+        if invalid.height:
+            raise ValueError("events frame source_kind must be 'daily' or 'quarterly'")
 
-    ordered = events.sort(["known_date", "fund_ticker", "security_id"], nulls_last=True).select(
-        *EVENT_COLUMNS
-    )
+    ordered = events.sort(
+        ["known_date", "fund_ticker", "security_id", "source_kind"], nulls_last=True
+    ).select(*EVENT_COLUMNS)
     rows: list[_Event] = []
-    undated = 0
+    undated = dict.fromkeys(SOURCE_KINDS, 0)
+    totals = dict.fromkeys(SOURCE_KINDS, 0)
     for row in ordered.iter_rows(named=True):
+        source_kind = str(row["source_kind"])
+        totals[source_kind] += 1
         known_date = row["known_date"]
         if not isinstance(known_date, date):
-            undated += 1
+            undated[source_kind] += 1
             continue
         portfolio_date = row["portfolio_date"]
         if not isinstance(portfolio_date, date):
-            undated += 1
+            undated[source_kind] += 1
             continue
         rows.append(
             _Event(
@@ -563,9 +637,10 @@ def _ordered_events(events: pl.DataFrame) -> tuple[list[_Event], int]:
                 event_type=str(row["event_type"]),
                 portfolio_date=portfolio_date,
                 known_date=known_date,
+                source_kind=source_kind,
             )
         )
-    return rows, undated
+    return rows, undated, totals
 
 
 def _optional_str(value: object) -> str | None:
@@ -574,10 +649,17 @@ def _optional_str(value: object) -> str | None:
     return str(value)
 
 
+def _empty_windows(fitted: list[tuple[str, int, int]]) -> dict[str, dict[str, Any]]:
+    return {
+        label: {"mean_car": None, "t_stat": None, "ci_low": None, "ci_high": None, "n": 0}
+        for label, _, _ in fitted
+    }
+
+
 def _empty_result(
     *,
-    n_events: int,
-    skipped: dict[str, int],
+    n_events_by_kind: dict[str, int],
+    skipped_by_kind: dict[str, dict[str, int]],
     model: Model,
     benchmark: str,
     window: tuple[int, int],
@@ -586,18 +668,15 @@ def _empty_result(
     seed: int,
     fitted: list[tuple[str, int, int]],
 ) -> EventStudyResult:
-    windows = {
-        label: {"mean_car": None, "t_stat": None, "ci_low": None, "ci_high": None, "n": 0}
-        for label, _, _ in fitted
-    }
+    windows_by_kind = {kind: _empty_windows(fitted) for kind in SOURCE_KINDS}
     return EventStudyResult(
         per_event=pl.DataFrame(schema=_PER_EVENT_SCHEMA),
         car_by_day=pl.DataFrame(schema=_CAR_BY_DAY_SCHEMA),
         summary=_summary(
-            n_events=n_events,
-            n_used=0,
-            skipped=skipped,
-            windows=windows,
+            n_events_by_kind=n_events_by_kind,
+            n_used_by_kind=dict.fromkeys(SOURCE_KINDS, 0),
+            skipped_by_kind=skipped_by_kind,
+            windows_by_kind=windows_by_kind,
             model=model,
             benchmark=benchmark,
             window=window,
@@ -763,6 +842,7 @@ def _per_event_frame(used: list[_UsedEvent]) -> pl.DataFrame:
             "estimation_days": entry.estimation_days,
             "alpha": entry.alpha,
             "beta": entry.beta,
+            "source_kind": entry.event.source_kind,
         }
         for label, column in _CAR_COLUMNS.items():
             record[column] = entry.cars.get(label)
@@ -770,8 +850,10 @@ def _per_event_frame(used: list[_UsedEvent]) -> pl.DataFrame:
     return pl.DataFrame(records, schema=_PER_EVENT_SCHEMA)
 
 
-def _car_by_day_frame(used: list[_UsedEvent], window: tuple[int, int]) -> pl.DataFrame:
-    """One row per relative day: mean AR, mean CAR and the (balanced) n."""
+def _car_by_day_frame(
+    used: list[_UsedEvent], window: tuple[int, int], *, source_kind: str
+) -> pl.DataFrame:
+    """One row per relative day and kind: mean AR, mean CAR and the balanced n."""
     days = list(range(window[0], window[1] + 1))
     count = len(used)
     mean_ar: list[float] = []
@@ -791,6 +873,7 @@ def _car_by_day_frame(used: list[_UsedEvent], window: tuple[int, int]) -> pl.Dat
             "mean_ar": mean_ar,
             "mean_car": mean_car,
             "n": [count] * len(days),
+            "source_kind": [source_kind] * len(days),
         },
         schema=_CAR_BY_DAY_SCHEMA,
     )
@@ -868,10 +951,10 @@ def _round(value: float | None) -> float | None:
 
 def _summary(
     *,
-    n_events: int,
-    n_used: int,
-    skipped: dict[str, int],
-    windows: dict[str, dict[str, Any]],
+    n_events_by_kind: dict[str, int],
+    n_used_by_kind: dict[str, int],
+    skipped_by_kind: dict[str, dict[str, int]],
+    windows_by_kind: dict[str, dict[str, dict[str, Any]]],
     model: Model,
     benchmark: str,
     window: tuple[int, int],
@@ -879,6 +962,25 @@ def _summary(
     bootstrap: int,
     seed: int,
 ) -> dict[str, Any]:
+    sections = {
+        kind: {
+            "n_events": n_events_by_kind[kind],
+            "n_used": n_used_by_kind[kind],
+            "skipped": dict(skipped_by_kind[kind]),
+            "windows": windows_by_kind[kind],
+        }
+        for kind in SOURCE_KINDS
+    }
+    active = [kind for kind in SOURCE_KINDS if n_events_by_kind[kind] > 0]
+    if len(active) <= 1:
+        primary = active[0] if active else SOURCE_KINDS[0]
+        top_windows: dict[str, dict[str, Any]] | None = windows_by_kind[primary]
+    else:
+        top_windows = None
+    total_skipped = {
+        reason: sum(skipped_by_kind[kind][reason] for kind in SOURCE_KINDS)
+        for reason in SKIP_REASONS
+    }
     return {
         "label": "exploratory",
         "model": model,
@@ -886,10 +988,11 @@ def _summary(
         "window": [window[0], window[1]],
         "estimation": [estimation[0], estimation[1]],
         "min_estimation_days": MIN_ESTIMATION_DAYS,
-        "n_events": n_events,
-        "n_used": n_used,
-        "skipped": dict(skipped),
-        "windows": windows,
+        "n_events": sum(n_events_by_kind.values()),
+        "n_used": sum(n_used_by_kind.values()),
+        "skipped": total_skipped,
+        "windows": top_windows,
+        "by_source_kind": sections,
         "bootstrap": {
             "resamples": bootstrap,
             "seed": seed,

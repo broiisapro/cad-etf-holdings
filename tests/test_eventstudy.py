@@ -43,6 +43,7 @@ EVENT_SCHEMA: dict[str, Any] = {
     "weight_after": pl.Float64,
     "delta": pl.Float64,
     "source_kind": pl.String,
+    "window_note": pl.String,
 }
 
 
@@ -135,6 +136,8 @@ def _event(
     ticker: str = "FCORP",
     exchange: str = "XNAS",
     event_type: str = "add",
+    source_kind: str = "daily",
+    window_note: str | None = None,
 ) -> dict[str, Any]:
     return {
         "fund_ticker": fund,
@@ -148,7 +151,8 @@ def _event(
         "weight_before": 0.0,
         "weight_after": 0.012,
         "delta": 0.012,
-        "source_kind": "daily",
+        "source_kind": source_kind,
+        "window_note": window_note,
     }
 
 
@@ -305,6 +309,122 @@ def test_duplicate_symbol_and_day_count_once_and_keep_the_first_fund() -> None:
     assert result.summary["skipped"]["duplicate"] == 1
     assert result.per_event["fund_ticker"].to_list() == ["FNDA", "FNDC"]
     assert "duplicate" in result.summary["notes"][0]
+
+
+def test_daily_and_quarterly_events_are_measured_and_reported_separately() -> None:
+    days = _days()
+    benchmark_returns, benchmark_closes = _flat_benchmark(days)
+    index = 150
+    known = days[index]
+    frame = _prices(
+        {
+            "SPY": (days, benchmark_closes),
+            "DDD": (days, _symbol_path(days, benchmark_returns, shocks={index: 0.02})),
+            "QQQ": (days, _symbol_path(days, benchmark_returns, shocks={index: 0.01})),
+        }
+    )
+    events = _events(
+        _event("FNDA", "ISIN:DAILY", known),
+        _event(
+            "QFND",
+            "ISIN:QUARTERLY",
+            known,
+            source_kind="quarterly",
+            window_note="the trade happened somewhere in the quarter",
+        ),
+    )
+    result = run_event_study(
+        events,
+        FakePrices(frame),
+        symbol_for=_mapper({"ISIN:DAILY": "DDD", "ISIN:QUARTERLY": "QQQ"}),
+    )
+    summary = result.summary
+    # Top-level counters are accounting totals; pooled windows are not reported.
+    assert summary["n_events"] == 2
+    assert summary["n_used"] == 2
+    assert summary["windows"] is None
+    daily = summary["by_source_kind"]["daily"]
+    quarterly = summary["by_source_kind"]["quarterly"]
+    assert (daily["n_events"], daily["n_used"]) == (1, 1)
+    assert (quarterly["n_events"], quarterly["n_used"]) == (1, 1)
+    assert daily["windows"]["[0,1]"]["mean_car"] == pytest.approx(0.02, abs=1e-12)
+    assert quarterly["windows"]["[0,1]"]["mean_car"] == pytest.approx(0.01, abs=1e-12)
+    assert daily["skipped"]["duplicate"] == 0
+    assert quarterly["skipped"]["duplicate"] == 0
+
+    assert set(result.per_event["source_kind"].to_list()) == {"daily", "quarterly"}
+    by_kind = result.car_by_day.partition_by("source_kind", as_dict=True)
+    assert set(by_kind) == {("daily",), ("quarterly",)}
+    daily_day0 = by_kind[("daily",)].filter(pl.col("relative_day") == 0)["mean_ar"].item()
+    quarterly_day0 = by_kind[("quarterly",)].filter(pl.col("relative_day") == 0)["mean_ar"].item()
+    assert daily_day0 == pytest.approx(0.02, abs=1e-12)
+    assert quarterly_day0 == pytest.approx(0.01, abs=1e-12)
+
+
+def test_same_symbol_and_day_in_different_source_kinds_is_not_a_duplicate() -> None:
+    days = _days()
+    benchmark_returns, benchmark_closes = _flat_benchmark(days)
+    index = 150
+    known = days[index]
+    frame = _prices(
+        {
+            "SPY": (days, benchmark_closes),
+            "AAA": (days, _symbol_path(days, benchmark_returns, shocks={index: 0.02})),
+        }
+    )
+    events = _events(
+        _event("FNDA", "ISIN:SAME", known),
+        _event("QFND", "ISIN:SAME", known, source_kind="quarterly"),
+    )
+    result = run_event_study(
+        events,
+        FakePrices(frame),
+        symbol_for=_mapper({"ISIN:SAME": "AAA"}),
+    )
+    for kind in ("daily", "quarterly"):
+        section = result.summary["by_source_kind"][kind]
+        assert section["n_events"] == 1
+        assert section["n_used"] == 1
+        assert section["skipped"]["duplicate"] == 0
+    assert result.per_event.height == 2
+
+
+def test_skip_counts_are_reported_per_source_kind() -> None:
+    days = _days()
+    benchmark_returns, benchmark_closes = _flat_benchmark(days)
+    index = 150
+    frame = _prices(
+        {
+            "SPY": (days, benchmark_closes),
+            "QQQ": (days, _symbol_path(days, benchmark_returns, shocks={index: 0.01})),
+        }
+    )
+    events = _events(
+        _event("FNDA", "TKR:XTSE:NOPE", days[index]),
+        _event("QFND", "ISIN:QUARTERLY", days[index], source_kind="quarterly"),
+    )
+    result = run_event_study(
+        events,
+        FakePrices(frame),
+        symbol_for=_mapper({"ISIN:QUARTERLY": "QQQ"}),
+    )
+    assert result.summary["by_source_kind"]["daily"]["skipped"]["no_symbol"] == 1
+    assert result.summary["by_source_kind"]["daily"]["n_used"] == 0
+    assert result.summary["by_source_kind"]["quarterly"]["skipped"]["no_symbol"] == 0
+    assert result.summary["by_source_kind"]["quarterly"]["n_used"] == 1
+    assert result.summary["skipped"]["no_symbol"] == 1
+    assert result.summary["n_used"] == 1
+    assert result.summary["n_events"] == 2
+
+
+def test_unknown_source_kind_is_rejected() -> None:
+    events = _events(_event("FNDA", "ISIN:AAA", date(2026, 8, 10), source_kind="monthly"))
+    with pytest.raises(ValueError, match="source_kind"):
+        run_event_study(
+            events,
+            FakePrices(pl.DataFrame(schema=PRICE_SCHEMA)),
+            symbol_for=_mapper({"ISIN:AAA": "AAA"}),
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -515,7 +635,8 @@ def test_t_statistic_uses_the_cross_sectional_standard_error() -> None:
 def test_car_by_day_is_cumulative_and_public_safe() -> None:
     result = _varied_result()
     frame = result.car_by_day
-    assert frame.columns == ["relative_day", "mean_ar", "mean_car", "n"]
+    assert frame.columns == ["relative_day", "mean_ar", "mean_car", "n", "source_kind"]
+    assert frame["source_kind"].to_list() == ["daily"] * 11
     assert frame["relative_day"].to_list() == list(range(-5, 6))
     running = 0.0
     for row in frame.iter_rows(named=True):
@@ -581,10 +702,19 @@ def test_empty_events_give_a_valid_empty_result_without_fetching() -> None:
             "car_0_1",
             "car_0_5",
             "car_m5_5",
+            "source_kind",
         ]
     )
     assert result.car_by_day.height == 0
-    assert result.car_by_day.columns == ["relative_day", "mean_ar", "mean_car", "n"]
+    assert result.car_by_day.columns == [
+        "relative_day",
+        "mean_ar",
+        "mean_car",
+        "n",
+        "source_kind",
+    ]
+    assert set(result.summary["by_source_kind"]) == {"daily", "quarterly"}
+    assert all(section["n_events"] == 0 for section in result.summary["by_source_kind"].values())
     assert json.dumps(result.to_public_json()) == json.dumps(result.to_public_json())
 
 
@@ -720,6 +850,7 @@ def test_events_contract_columns_are_the_documented_ones() -> None:
         "event_type",
         "portfolio_date",
         "known_date",
+        "source_kind",
     )
 
 
