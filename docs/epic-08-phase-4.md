@@ -1,6 +1,6 @@
 # Epic 08 — Phase 4: depth and coverage
 
-**Status: merged on `main`; not yet tagged. Counts and dates below are as of
+**Status: shipped as `v1.3.0`. Counts and dates below are as of
 2026-12-23 unless another date is given.**
 
 ## Goal
