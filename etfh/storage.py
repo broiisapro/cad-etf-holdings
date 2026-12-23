@@ -4,16 +4,23 @@ Layout (D20): ``<root>/<issuer>/<ticker>/<YYYY-MM-DD>/<fetched_at>.<ext>``
 where ``<fetched_at>`` is the UTC timestamp ``YYYYMMDDTHHMMSSZ``, with a
 sidecar ``<fetched_at>.meta.json`` next to each file. The directory date is the
 file's as-of hint when known, otherwise the fetch date.
+
+The sidecar is named after the fetch second alone, so no two files in one
+directory may share it. A later file that would is stored at the next free
+second: later, never earlier, so ``known_at`` never precedes the fetch (D7).
 """
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import re
 import tempfile
-from datetime import UTC, date, datetime
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +38,28 @@ def read_meta(path: str | Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError(f"{path}: sidecar metadata must be a JSON object")
     return data
+
+
+@contextmanager
+def _locked(directory: Path) -> Iterator[None]:
+    """Hold an exclusive lock on ``directory``; no lock file enters the store."""
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def _stamp(moment: datetime) -> str:
+    return moment.strftime("%Y%m%dT%H%M%SZ")
+
+
+def _free_fetch_time(directory: Path, fetched_at: datetime) -> datetime:
+    """``fetched_at``, moved later by whole seconds while its stamp is taken."""
+    while any(directory.glob(f"{_stamp(fetched_at)}.*")):
+        fetched_at += timedelta(seconds=1)
+    return fetched_at
 
 
 class RawStore:
@@ -59,7 +88,9 @@ class RawStore:
 
         ``fetched_at`` must be timezone-aware; it is converted to UTC. If a
         file with the same SHA-256 already exists for this issuer, ticker and
-        date, nothing is written and the existing file is returned.
+        date, nothing is written and the existing file is returned. If another
+        file of that date has the same fetch second, this one is stored at the
+        next free second, and the returned ``fetched_at`` says which.
         """
         if fetched_at.tzinfo is None:
             raise ValueError("fetched_at must be timezone-aware (UTC)")
@@ -70,18 +101,45 @@ class RawStore:
         sha256 = hashlib.sha256(content).hexdigest()
         day = as_of_hint if as_of_hint is not None else fetched_utc.date()
         directory = self.root / issuer / fund_ticker / day.isoformat()
-        stamp = fetched_utc.strftime("%Y%m%dT%H%M%SZ")
-
-        existing = self._find_by_sha256(directory, sha256)
-        if existing is not None:
-            return existing
-
-        target = directory / f"{stamp}.{clean_ext}"
-        if target.exists():
-            raise FileExistsError(
-                f"{target} already exists with different content for the same fetch time"
-            )
         directory.mkdir(parents=True, exist_ok=True)
+        with _locked(directory):
+            existing = self._find_by_sha256(directory, sha256)
+            if existing is not None:
+                return existing
+            fetched_utc = _free_fetch_time(directory, fetched_utc)
+            meta: dict[str, Any] = {
+                "url": url,
+                "source_id": source_id,
+                "issuer": issuer,
+                "fund_ticker": fund_ticker,
+                "as_of_hint": as_of_hint.isoformat() if as_of_hint is not None else None,
+                "fetched_at": fetched_utc.isoformat(),
+                "sha256": sha256,
+                "content_type": content_type,
+                "http_status": http_status,
+                "etag": etag,
+                "last_modified": last_modified,
+                "bytes": len(content),
+            }
+            target = self._put(directory, _stamp(fetched_utc), clean_ext, content, meta)
+        return RawFile(
+            source_id=source_id,
+            issuer=issuer,
+            fund_ticker=fund_ticker,
+            as_of_hint=as_of_hint,
+            fetched_at=fetched_utc,
+            url=url,
+            path=target,
+            sha256=sha256,
+            content_type=content_type,
+            ext=clean_ext,
+        )
+
+    def _put(
+        self, directory: Path, stamp: str, ext: str, content: bytes, meta: dict[str, Any]
+    ) -> Path:
+        """Write the data file, then its sidecar, under a free ``stamp``."""
+        target = directory / f"{stamp}.{ext}"
         temp_path: Path | None = None
         try:
             with tempfile.NamedTemporaryFile(
@@ -97,37 +155,12 @@ class RawStore:
                 temp_path.unlink(missing_ok=True)
             raise
 
-        meta: dict[str, Any] = {
-            "url": url,
-            "source_id": source_id,
-            "issuer": issuer,
-            "fund_ticker": fund_ticker,
-            "as_of_hint": as_of_hint.isoformat() if as_of_hint is not None else None,
-            "fetched_at": fetched_utc.isoformat(),
-            "sha256": sha256,
-            "content_type": content_type,
-            "http_status": http_status,
-            "etag": etag,
-            "last_modified": last_modified,
-            "bytes": len(content),
-        }
         sidecar = directory / f"{stamp}{_META_SUFFIX}"
         sidecar.write_text(
             json.dumps(meta, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
-        return RawFile(
-            source_id=source_id,
-            issuer=issuer,
-            fund_ticker=fund_ticker,
-            as_of_hint=as_of_hint,
-            fetched_at=fetched_utc,
-            url=url,
-            path=target,
-            sha256=sha256,
-            content_type=content_type,
-            ext=clean_ext,
-        )
+        return target
 
     def iter_raw(self) -> list[RawFile]:
         """Return every stored file, ordered by issuer, ticker, date, fetched_at."""
