@@ -309,7 +309,7 @@ def test_evolve_fetch_stores_newest_pdf(tmp_path: Path, fake_clock: FakeClock) -
     assert len(raw_files) == 1
     assert raw_files[0].url == EVOLVE_NEW
     assert raw_files[0].path.read_bytes() == pdf
-    assert fake_clock.sleeps == [1.0, 1.0]
+    assert fake_clock.sleeps == [10.0, 10.0]
 
 
 def test_evolve_fetch_uses_the_published_file_stem_parameter(
