@@ -175,6 +175,7 @@ def _fund_metric(
 def test_clean_database_exits_zero(tmp_path: Path) -> None:
     con = _connect(tmp_path)
     _file_version(con, SHA_A)
+    _holding(con, 1, security_id="ISIN:SYN1")
     summary = summarize(con)
     assert exit_code(summary) == 0
     assert summary.files_included == 1
@@ -183,7 +184,7 @@ def test_clean_database_exits_zero(tmp_path: Path) -> None:
     assert "files: 1 total (1 included, 0 excluded)" in text
     assert "warnings: 0" in text
     assert "unmatched securities: 0" in text
-    assert "unmatched weight share (included files): none" in text
+    assert "syn_csv 0.00%" in text
     assert "inconsistent:" not in text
 
 
@@ -216,6 +217,7 @@ def test_two_excluded_errored_files_exit_zero_and_are_listed(tmp_path: Path) -> 
 def test_errored_file_marked_included_is_inconsistent_and_exits_one(tmp_path: Path) -> None:
     con = _connect(tmp_path)
     _file_version(con, SHA_A, status="included")
+    _holding(con, 1, security_id="ISIN:SYN1")
     _qa_event(con, SHA_A)
     summary = summarize(con)
     assert exit_code(summary) == 1
@@ -234,6 +236,7 @@ def test_errored_file_marked_included_is_inconsistent_and_exits_one(tmp_path: Pa
 def test_errored_file_without_a_version_row_is_inconsistent_and_exits_one(tmp_path: Path) -> None:
     con = _connect(tmp_path)
     _file_version(con, SHA_A)
+    _holding(con, 1, security_id="ISIN:SYN1")
     _qa_event(con, SHA_B, check="parse_error", detail="ValueError: bad table", excluded=True)
     summary = summarize(con)
     assert exit_code(summary) == 1
@@ -248,6 +251,73 @@ def test_errored_file_without_a_version_row_is_inconsistent_and_exits_one(tmp_pa
     assert "    error parse_error: ValueError: bad table" in text
 
 
+def test_included_file_without_holdings_rows_is_inconsistent(tmp_path: Path) -> None:
+    """Two funds store one file, but every row was written under the first."""
+    con = _connect(tmp_path)
+    for fund in ("SYNA", "SYNC"):
+        _file_version(con, SHA_A, fund=fund)
+    _holding(con, 1, security_id="ISIN:SYN1", fund="SYNA", weight=1.0)
+    _holding(con, 1, security_id="ISIN:SYN1", fund="SYNA", weight=1.0)
+    summary = summarize(con)
+    assert exit_code(summary) == 1
+    assert [(entry.fund_ticker, entry.reason) for entry in summary.inconsistent_files] == [
+        ("SYNC", "included but has no holdings rows")
+    ]
+    assert f"SYNC as_of=2026-11-02 source=syn_csv sha={SHA_A}: included but has" in render(summary)
+    assert "included but has no holdings rows" in render_markdown(summary)
+
+
+def test_holdings_rows_under_another_fund_are_inconsistent(tmp_path: Path) -> None:
+    con = _connect(tmp_path)
+    _file_version(con, SHA_A, fund="SYNA")
+    _holding(con, 1, security_id="ISIN:SYN1", fund="SYNA")
+    _holding(con, 2, security_id="ISIN:SYN2", fund="SYNC")
+    # Rows of an excluded file must not reach the holdings table either.
+    _file_version(con, SHA_B, fund="SYND", status="excluded")
+    _holding(con, 3, security_id="ISIN:SYN3", fund="SYND", sha=SHA_B)
+    summary = summarize(con)
+    assert exit_code(summary) == 1
+    assert [(entry.fund_ticker, entry.reason) for entry in summary.inconsistent_files] == [
+        ("SYNC", "holdings rows without an included file version"),
+        ("SYND", "holdings rows without an included file version"),
+    ]
+
+
+def test_findings_stay_with_the_fund_when_two_funds_store_one_file(tmp_path: Path) -> None:
+    con = _connect(tmp_path)
+    _file_version(con, SHA_A, fund="SYNA")
+    _holding(con, 1, security_id="ISIN:SYN1", fund="SYNA")
+    _file_version(con, SHA_A, fund="SYNC", status="excluded")
+    _file_version(con, SHA_A, fund="SYND", status="excluded")
+    _qa_event(con, SHA_A, fund="SYNC", check="parse_error", detail="SYNC failed")
+    _qa_event(con, SHA_A, fund="SYND", check="parse_error", detail="SYND failed")
+    summary = summarize(con)
+    assert (summary.files_included, summary.files_excluded) == (1, 2)
+    assert summary.inconsistent_files == ()
+    assert [(entry.fund_ticker, entry.findings) for entry in summary.excluded_files] == [
+        ("SYNC", (("parse_error", "error", "SYNC failed"),)),
+        ("SYND", (("parse_error", "error", "SYND failed"),)),
+    ]
+    assert exit_code(summary) == 0
+
+
+def test_asof_leaves_out_findings_of_a_fund_that_stored_the_file_later(tmp_path: Path) -> None:
+    con = _connect(tmp_path, sources=True)
+    _source(con, "syn_csv", issuer="synthetic", kind="daily_holdings")
+    _file_version(con, SHA_A, fund="SYNA")
+    _holding(con, 1, security_id="ISIN:SYN1", fund="SYNA")
+    later = datetime(2026, 11, 10, 22, tzinfo=UTC)
+    _file_version(con, SHA_A, fund="SYNC", status="excluded", known_at=later)
+    _qa_event(con, SHA_A, fund="SYNC", check="parse_error")
+    _qa_event(con, SHA_A, fund="SYNC", check="negative_weight", severity="warning")
+    before = summarize(con, asof=date(2026, 11, 4))
+    assert (before.files_included, before.files_excluded, before.warnings) == (1, 0, 0)
+    assert before.inconsistent_files == ()
+    after = summarize(con, asof=date(2026, 11, 10))
+    assert (after.files_included, after.files_excluded, after.warnings) == (1, 1, 1)
+    assert exit_code(after) == 0
+
+
 def test_missing_tables_exit_one(tmp_path: Path) -> None:
     con = _connect(tmp_path, tables=False)
     summary = summarize(con)
@@ -259,6 +329,7 @@ def test_missing_tables_exit_one(tmp_path: Path) -> None:
 def test_warnings_counted_without_excluding(tmp_path: Path) -> None:
     con = _connect(tmp_path)
     _file_version(con, SHA_A)
+    _holding(con, 1, security_id="ISIN:SYN1")
     _qa_event(con, SHA_A, check="negative_weight", severity="warning", excluded=False)
     _qa_event(con, SHA_A, check="declared_unit", severity="info", excluded=False)
     summary = summarize(con)
@@ -817,6 +888,7 @@ def test_metrics_files_funds_and_latest_dates(tmp_path: Path) -> None:
     _source(con, "bmo_metrics", issuer="bmo", kind="fund_metrics")
     _source(con, "evolve_metrics", issuer="evolve", kind="fund_metrics")
     _file_version(con, SHA_A, fund="ZEM", source="bmo_daily")
+    _holding(con, 1, security_id="ISIN:SYN1", fund="ZEM", source="bmo_daily")
     for day in (date(2026, 10, 27), date(2026, 10, 28), date(2026, 10, 29)):
         _file_version(con, SHA_B, fund="ZEM", source="bmo_metrics", as_of=day)
         _fund_metric(con, fund="ZEM", source="bmo_metrics", as_of=day, sha=SHA_B)
@@ -837,7 +909,7 @@ def test_metrics_files_funds_and_latest_dates(tmp_path: Path) -> None:
     assert "  funds with metrics: 2" in text
     assert "    bmo 2026-10-29" in text
     assert "    evolve 2026-10-20" in text
-    # A file is one stored input per source: the three dated versions of the
+    # A file is one fund's stored input: the three dated versions of the
     # BMO metrics history are one metrics file, and the top line still counts
     # holdings inputs only.
     assert "files: 1 total (1 included, 0 excluded)" in text
@@ -903,6 +975,7 @@ def test_metrics_parse_error_without_a_version_is_inconsistent(tmp_path: Path) -
     con = _connect(tmp_path, sources=True, metrics=True)
     _source(con, "syn_daily", issuer="synthetic", kind="daily_holdings")
     _file_version(con, SHA_A, fund="SYNA", source="syn_daily")
+    _holding(con, 1, security_id="ISIN:SYN1", source="syn_daily")
     _qa_event(
         con,
         SHA_B,
@@ -931,6 +1004,7 @@ def test_metrics_findings_never_make_a_holdings_file_inconsistent(tmp_path: Path
     _source(con, "purpose_metrics", issuer="purpose", kind="fund_metrics")
     # One raw file: a clean holdings version and an excluded metrics version.
     _file_version(con, SHA_A, fund="PHR", source="purpose_daily")
+    _holding(con, 1, security_id="ISIN:SYN1", fund="PHR", source="purpose_daily")
     _file_version(con, SHA_A, fund="PHR", source="purpose_metrics", status="excluded")
     _qa_event(
         con,
@@ -1092,6 +1166,7 @@ def test_metrics_parse_error_on_a_holdings_file_keeps_it_in_holdings(tmp_path: P
     con = _connect(tmp_path, sources=True)
     _source(con, "syn_daily", issuer="synthetic", kind="daily_holdings")
     _file_version(con, SHA_A, fund="SYNA", source="syn_daily")
+    _holding(con, 1, security_id="ISIN:SYN1", source="syn_daily")
     _qa_event(
         con,
         SHA_A,

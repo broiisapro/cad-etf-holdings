@@ -25,6 +25,12 @@ problem file. As-of dates for files that never parsed fall back to the raw
 hint, then the fetch date in America/Toronto; ``file_version`` follows the
 usual rule.
 
+Two funds can store the same bytes, because some issuers publish one disclosure
+for several unit classes. A parsed frame carries the ticker of the fund it was
+read for, so parsed files and parse failures are kept per source, fund and
+SHA-256, never per SHA-256 alone. As a check on that, a file whose rows are
+missing or carry another fund's ticker is excluded with a ``fund_rows`` error.
+
 The build also writes an additive ``sources`` table (``source_id``, ``issuer``,
 ``kind``, ``format``) from the config it loaded, which analytics uses for the
 daily-over-quarterly priority and the ``partial`` flag (D53), and the review
@@ -114,12 +120,11 @@ from etfh.secmaster.names import name_proposals, reference_names
 from etfh.secmaster.reports import fuzzy_proposals, unmatched_report
 from etfh.storage import RawStore
 from etfh.types import FileFormat, ParsedFile, Parser, RawFile, SourceKind
-from etfh.validate import ValidationConfig, is_excluded, validate_file
+from etfh.validate import QaFinding, ValidationConfig, is_excluded, validate_file
 
 if TYPE_CHECKING:
     from etfh.secmaster.openfigi import FigiLookup
     from etfh.secmaster.resolve import SecurityMaster
-    from etfh.validate import QaFinding
 
 __all__ = ["CHANGE_THRESHOLD", "NAME_PROPOSAL_COLUMNS", "BuildResult", "build", "connect"]
 
@@ -138,6 +143,11 @@ _PERSISTED_NOTES: frozenset[str] = frozenset(
         "exchange_codes",
     }
 )
+
+#: One fund's copy of one file: source id, fund ticker and SHA-256. A parser's
+#: output depends on all three, so the hash alone would mix up funds that store
+#: the same bytes.
+_FileKey = tuple[str, str, str]
 
 DDL_SOURCES = """
 CREATE TABLE IF NOT EXISTS sources (
@@ -349,13 +359,13 @@ class _MetricsRecord:
 class _MetricsCache:
     """Parsed metrics files and their findings, shared across duplicate fetches.
 
-    Files with the same SHA-256 are parsed and validated once per metrics
-    parser, so a raw file stored twice cannot produce duplicate findings.
+    One fund's copies of the same bytes are parsed and validated once per
+    metrics parser, so a raw file stored twice cannot produce duplicate findings.
     """
 
-    parsed: dict[tuple[str, int], ParsedFile] = field(default_factory=dict)
-    parse_errors: dict[tuple[str, int], str] = field(default_factory=dict)
-    findings: dict[tuple[str, str], list[QaFinding]] = field(default_factory=dict)
+    parsed: dict[tuple[_FileKey, int], ParsedFile] = field(default_factory=dict)
+    parse_errors: dict[tuple[_FileKey, int], str] = field(default_factory=dict)
+    findings: dict[tuple[_FileKey, str], list[QaFinding]] = field(default_factory=dict)
 
 
 def build(
@@ -400,8 +410,8 @@ def build(
     metrics_validator_fn = metrics_validator
 
     raws = RawStore(raw_root).iter_raw()
-    parsed_cache: dict[str, ParsedFile] = {}
-    parse_failures: dict[str, tuple[str, str]] = {}
+    parsed_cache: dict[_FileKey, ParsedFile] = {}
+    parse_failures: dict[_FileKey, tuple[str, str]] = {}
     qa_rows: list[dict[str, Any]] = []
     records: dict[tuple[str, str, date, str], _Record] = {}
     metrics_cache = _MetricsCache()
@@ -442,26 +452,27 @@ def build(
                     f"no metrics parser for .{raw.ext} files from source {source.id}",
                 )
         else:
-            if raw.sha256 not in parsed_cache and raw.sha256 not in parse_failures:
+            file_key = _file_key(raw)
+            if file_key not in parsed_cache and file_key not in parse_failures:
                 parser = find_parser(raw, source)
                 if parser is None:
                     if not metrics_parsers:
-                        parse_failures[raw.sha256] = (
+                        parse_failures[file_key] = (
                             "no_parser",
                             f"no parser for .{raw.ext} files from source {source.id}",
                         )
                 else:
                     try:
-                        parsed_cache[raw.sha256] = parser.parse(raw)
+                        parsed_cache[file_key] = parser.parse(raw)
                     except Exception as error:
-                        parse_failures[raw.sha256] = (
+                        parse_failures[file_key] = (
                             "parse_error",
                             f"{type(error).__name__}: {error}",
                         )
-            if raw.sha256 in parse_failures:
-                finding = parse_failures[raw.sha256]
+            if file_key in parse_failures:
+                finding = parse_failures[file_key]
             else:
-                parsed = parsed_cache.get(raw.sha256)
+                parsed = parsed_cache.get(file_key)
                 if parsed is not None:
                     as_of_date = parsed.as_of_date
                     if parsed.published_at is not None:
@@ -597,6 +608,9 @@ def build(
             fund_asset_class=candidate.fund.asset_class,
             config=validation_config,
         )
+        fund_rows = _fund_rows_finding(assigned, version.fund_ticker)
+        if fund_rows is not None:
+            findings = [*findings, fund_rows]
         excluded = is_excluded(findings)
         file_version_rows.append(
             {
@@ -728,6 +742,25 @@ def _prefetch_figi(security_master: SecurityMaster, records: Iterable[_Record]) 
         prefetch(frames)
 
 
+def _file_key(raw: RawFile) -> _FileKey:
+    return (raw.source_id, raw.fund_ticker, raw.sha256)
+
+
+def _fund_rows_finding(frame: pl.DataFrame, fund_ticker: str) -> QaFinding | None:
+    """An error unless the file has rows and all of them belong to its fund."""
+    if frame.is_empty():
+        return QaFinding("fund_rows", "error", "no holdings rows")
+    foreign = frame.filter(pl.col("fund_ticker").ne_missing(fund_ticker))
+    if foreign.is_empty():
+        return None
+    tickers = ", ".join(sorted(str(value) for value in foreign["fund_ticker"].unique().to_list()))
+    return QaFinding(
+        "fund_rows",
+        "error",
+        f"{foreign.height} of {frame.height} row(s) belong to another fund: {tickers}",
+    )
+
+
 def _fallback_as_of(raw: RawFile) -> date:
     """The as-of date for a file that never parsed: hint, else fetch date (D30)."""
     if raw.as_of_hint is not None:
@@ -798,8 +831,9 @@ def _collect_metrics(
     """
     records: list[_MetricsRecord] = []
     events: list[dict[str, Any]] = []
+    file_key = _file_key(raw)
     for index, parser in enumerate(metrics_parsers):
-        cache_key = (raw.sha256, index)
+        cache_key = (file_key, index)
         if cache_key not in cache.parsed and cache_key not in cache.parse_errors:
             try:
                 parsed_metrics = parser.parse(raw)
@@ -862,7 +896,7 @@ def _collect_metrics(
                 )
                 continue
             subset = parsed.frame.filter(pl.col("source_id") == source_id)
-            findings = cache.findings.get((raw.sha256, source_id))
+            findings = cache.findings.get((file_key, source_id))
             if findings is None:
                 findings = validator(
                     ParsedFile(
@@ -875,7 +909,7 @@ def _collect_metrics(
                     source=metrics_source,
                     config=config,
                 )
-                cache.findings[(raw.sha256, source_id)] = findings
+                cache.findings[(file_key, source_id)] = findings
                 excluded_file = is_excluded(findings)
                 for finding in findings:
                     events.append(

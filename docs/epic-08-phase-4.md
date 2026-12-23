@@ -234,12 +234,6 @@ The wider universe exposed layouts the parsers misread:
 
 Data correctness:
 
-- **Unit classes that share one PDF are wrong in built tables.** `etfh build`
-  parses identical bytes once, so every class's rows land on the first ticker.
-  That fund is counted once per class (BCCC sums to 200 %), the others have no
-  holdings, and `etfh qa` still exits 0. On 2026-12-23 it emptied 2 classes in a
-  copy of the live store and 31 in the same copy plus the Phase 4 test
-  collection. The fix is to key the parse cache by fund as well as SHA-256.
 - **A stale daily portfolio still beats a newer quarterly list** (D42), so a
   Purpose fund shows its flagged 2026-10-28 file.
 
