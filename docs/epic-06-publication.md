@@ -25,9 +25,11 @@ maintainer's go-ahead (D79).
 ### Weekly digest (FR-3.1)
 
 `etfh.digest.build_digest(con, week_end, *, public, sources, funds, top_n=10,
-overlap_threshold=0.01)` returns a JSON-ready dict with `schema_version: 2` (1
-before Phase 4, which added `ownership`, a per-fund `trend` and
-`ownership_top_n`; see [Epic 8](epic-08-phase-4.md)).
+overlap_threshold=0.01)` returns a JSON-ready dict with `schema_version: 3`.
+Phase 4 added `ownership`, a per-fund `trend` and `ownership_top_n` (version 2),
+then `stale` per fund and `quality.stale_funds` (version 3); see
+[Epic 8](epic-08-phase-4.md). A fund whose portfolio is stale at the week end
+keeps its dated row with null turnover and is left out of the cross-fund lists.
 
 - **Window.** `week_start = week_end - 7 days` and the default week end is the
   most recent Friday (`default_week_end`). `known_by` records
@@ -133,8 +135,8 @@ portfolio date, `known_date`, weights before and after, delta and source kind.
 - A republished version compares with the version it replaces, so a correction
   does not repeat the original add; the next new portfolio date compares with
   the newest version of the latest earlier date.
-- Cash, fx, derivative, balancing-line (D80c), physical-commodity (D82) and
-  unmatched rows never become events. Duplicate lines for one security are
+- Cash, fx, derivative, balancing-line (D80c), physical-commodity (D82),
+  physical-crypto (D107) and unmatched rows never become events. Duplicate lines for one security are
   summed first.
 - Quarterly mode is off by default: with `include_quarterly=True` each fund's
   quarterly lists form their own chain, only additions count, and missing
@@ -301,8 +303,9 @@ All names below match the merged code.
   `etfh.digest.validate_digest(doc) -> None`;
   `etfh.digest.default_week_end(today: date) -> date`;
   `etfh.digest.securities_disclosed(fund, sources, public=...)`.
-- Digest document, now `schema_version: 2`: adds `ownership` and a per-fund
-  `trend` ([Epic 8](epic-08-phase-4.md)); version 1 is still read. Version 1
+- Digest document, now `schema_version: 3`: version 2 added `ownership` and a
+  per-fund `trend`, version 3 `stale` per fund and `quality.stale_funds`
+  ([Epic 8](epic-08-phase-4.md)); versions 1 and 2 are still read. Version 1
   (partial content):
   `week_start`, `week_end`, `known_by`, `public`, `demo`,
   `funds[]` (`ticker`, `issuer`, `name`, `securities_disclosed`, `status`,
