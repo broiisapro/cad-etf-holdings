@@ -487,10 +487,15 @@ def test_without_a_job_summary_the_report_goes_to_stdout(tmp_path: Path) -> None
 _RUN_URL = "https://github.com/fixture/repo/actions/runs/101"
 _STALE = (
     "health: source=purpose_daily newest=2026-10-28 age_business_days=39 "
-    "funds_current=0/12 status=stale\n"
+    "funds_current=0/12 funds_without_files=0 status=stale\n"
+)
+_PARTIAL = (
+    "health: source=evolve_daily newest=2026-12-21 age_business_days=1 "
+    "funds_current=1/47 funds_without_files=41 status=partial\n"
 )
 _CURRENT = (
-    "health: source=bmo_daily newest=2026-10-22 age_business_days=1 funds_current=16/16 status=ok\n"
+    "health: source=bmo_daily newest=2026-10-22 age_business_days=1 "
+    "funds_current=16/16 funds_without_files=0 status=ok\n"
 )
 _TABLE = "## Source health\n\n| purpose_daily | stale |\n"
 
@@ -545,6 +550,26 @@ def test_a_recovered_source_closes_its_issue(tmp_path: Path) -> None:
     assert issue["state"] == "closed"
     assert issue["comments"][-1].startswith("recovered in ")
     assert "/actions/runs/102" in issue["comments"][-1]
+
+
+def test_a_partly_delivering_source_shares_the_issue_of_a_stale_one(tmp_path: Path) -> None:
+    sandbox = _sandbox(tmp_path)
+    for run, health in enumerate(
+        (_PARTIAL, _PARTIAL, _PARTIAL.replace("status=partial", "status=stale")), start=101
+    ):
+        result = _alerting(sandbox, _CURRENT + health, run=run)
+        assert result.returncode == 0, result.stderr
+
+    [issue] = _alert_issues(sandbox)
+    assert issue["title"] == "Daily source evolve_daily delivers only some of its funds"
+    assert "<!-- ops-alert key: source-evolve_daily -->" in issue["body"]
+    assert issue["state"] == "open"
+    assert len(issue["comments"]) == 1  # one a week, also when it gets worse
+
+    recovered = _alerting(sandbox, _PARTIAL.replace("status=partial", "status=ok"), run=104)
+    assert recovered.returncode == 0, recovered.stderr
+    [issue] = _alert_issues(sandbox)
+    assert issue["state"] == "closed"
 
 
 def test_a_hand_run_reports_health_without_touching_issues(tmp_path: Path) -> None:

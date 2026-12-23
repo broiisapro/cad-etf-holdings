@@ -13,9 +13,11 @@ import os
 import subprocess
 import sys
 from dataclasses import dataclass
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -34,8 +36,10 @@ _RUN_URL_TWO = "https://github.com/fixture/repo/actions/runs/202"
 _RUN_URL_THREE = "https://github.com/fixture/repo/actions/runs/303"
 _RUN_URL_FOUR = "https://github.com/fixture/repo/actions/runs/404"
 
-# Hermetic gh double: implements only the issue subcommands the alert script
-# uses, persisting its state as JSON under $ETFH_FAKE_GH_STATE.
+# Hermetic gh double: implements only the issue and label subcommands the alert
+# script uses, persisting its state as JSON under $ETFH_FAKE_GH_STATE. "labels"
+# holds the labels the repository has (absent: ops-alert exists) and
+# "label_create_fails" makes creating one fail.
 _FAKE_GH = r"""
 import json
 import os
@@ -114,6 +118,15 @@ def handle_issue_list(args):
     issues = issues[:limit]
     if "--jq" in opts:
         expression = opts["--jq"][-1]
+        # The script's own filter: labelled, or opened by the workflow's account.
+        label = re.search(r'\.name == "([^"]*)"', expression)
+        author = re.search(r'\.author\.login == "([^"]*)"', expression)
+        if label and author:
+            issues = [
+                issue
+                for issue in issues
+                if label.group(1) in issue["labels"] or issue["author"] == author.group(1)
+            ]
         match = re.search(r'contains\("([^"]*)"\)', expression)
         if match and "select(.body" in expression:
             marker = match.group(1)
@@ -137,6 +150,9 @@ def handle_issue_create(args):
     if positional:
         die("unexpected arguments to issue create")
     state = load()
+    for label in opts.get("--label", []):
+        if label not in state.get("labels", ["ops-alert"]):
+            die(f"could not add label: '{label}' not found")
     number = state["next_number"]
     state["next_number"] = number + 1
     state["issues"].append(
@@ -145,12 +161,24 @@ def handle_issue_create(args):
             "title": opts.get("--title", [""])[-1],
             "body": opts.get("--body", [""])[-1],
             "labels": list(opts.get("--label", [])),
+            "author": "app/github-actions",
             "state": "open",
             "comments": [],
         }
     )
     save(state)
     print(f"{BASE}/issues/{number}")
+
+
+def handle_label_create(args):
+    opts, positional = parse(args, ("--color", "--description"))
+    if len(positional) != 1:
+        die("label create needs a name")
+    state = load()
+    if state.get("label_create_fails"):
+        die("HTTP 403: Resource not accessible by integration")
+    state.setdefault("labels", []).append(positional[0])
+    save(state)
 
 
 def handle_issue_comment(args):
@@ -195,6 +223,9 @@ def handle_issue_view(args):
 def main():
     args = sys.argv[1:]
     log(args)
+    if args[:2] == ["label", "create"]:
+        handle_label_create(args[2:])
+        return
     if len(args) < 2 or args[0] != "issue":
         die(f"unsupported command: {' '.join(args)}")
     subcommand = args[1]
@@ -432,6 +463,65 @@ def test_close_comments_recovered_and_is_idempotent(tmp_path: Path) -> None:
     assert _RUN_URL_FOUR in issues[1]["comments"][0]
 
 
+def _edit_state(sandbox: Sandbox, **changes: Any) -> None:
+    sandbox.state.write_text(json.dumps({**_state(sandbox), **changes}), encoding="utf-8")
+
+
+def test_a_missing_label_is_created(tmp_path: Path) -> None:
+    sandbox = _sandbox(tmp_path)
+    _edit_state(sandbox, labels=[])
+
+    result = _alert(sandbox, "open", "collect", "Scheduled collection is failing", _RUN_URL_ONE)
+
+    assert result.returncode == 0, result.stderr
+    assert _state(sandbox)["labels"] == ["ops-alert"]
+    [issue] = _issues(sandbox)
+    assert issue["labels"] == ["ops-alert"]
+    assert len(issue["comments"]) == 1
+
+
+def test_an_alert_without_a_label_is_opened_found_again_and_closed(tmp_path: Path) -> None:
+    sandbox = _sandbox(tmp_path)
+    _edit_state(sandbox, labels=[], label_create_fails=True)
+    title = "Scheduled collection is failing"
+
+    first = _alert(sandbox, "open", "collect", title, _RUN_URL_ONE)
+    assert first.returncode == 0, first.stderr
+    assert "without label ops-alert" in first.stderr
+    second = _alert(sandbox, "open", "collect", title, _RUN_URL_TWO)
+    assert second.returncode == 0, second.stderr
+
+    [issue] = _issues(sandbox)
+    assert issue["labels"] == []
+    assert len(issue["comments"]) == 2
+
+    closed = _alert(sandbox, "close", "collect", title, _RUN_URL_THREE)
+    assert closed.returncode == 0, closed.stderr
+    assert _issues(sandbox)[0]["state"] == "closed"
+
+
+def test_a_marker_pasted_by_somebody_else_is_not_an_alert(tmp_path: Path) -> None:
+    sandbox = _sandbox(tmp_path)
+    foreign = {
+        "number": 1,
+        "title": "Unrelated",
+        "body": "<!-- ops-alert key: collect -->",
+        "labels": [],
+        "author": "somebody",
+        "state": "open",
+        "comments": [],
+    }
+    _edit_state(sandbox, next_number=2, issues=[foreign])
+    title = "Scheduled collection is failing"
+
+    assert _alert(sandbox, "open", "collect", title, _RUN_URL_ONE).returncode == 0
+    assert _alert(sandbox, "close", "collect", title, _RUN_URL_TWO).returncode == 0
+
+    issues = _issues(sandbox)
+    assert issues[0] == foreign
+    assert [issue["state"] for issue in issues] == ["open", "closed"]
+
+
 def test_alert_script_rejects_bad_invocations_before_calling_gh(tmp_path: Path) -> None:
     sandbox = _sandbox(tmp_path)
 
@@ -474,10 +564,15 @@ def _seed_day(
     *,
     issuer: str = "synthetic",
     ticker: str = "SYNA",
+    stated: bool = True,
 ) -> None:
+    """One stored file; without a stated date, ``day`` is only its fetch date."""
     directory = data / "raw" / issuer / ticker / day
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "20260101T000000Z.csv").write_text("fake holdings\n", encoding="utf-8")
+    # The same layout as RawStore.write.
+    meta = json.dumps({"as_of_hint": day if stated else None, "bytes": 14}, indent=2)
+    (directory / "20260101T000000Z.meta.json").write_text(f"{meta}\n", encoding="utf-8")
 
 
 def _staleness(data: Path, today: str | None) -> subprocess.CompletedProcess[str]:
@@ -504,28 +599,75 @@ def test_staleness_script_is_executable_and_parses() -> None:
     assert "date -d " not in text
 
 
-def test_staleness_limit_is_more_than_four_days_on_a_weekday(tmp_path: Path) -> None:
+def test_staleness_limit_is_four_business_days(tmp_path: Path) -> None:
     data = tmp_path / "data"
-    _seed_day(data, "2026-12-18")  # Friday
+    _seed_day(data, "2026-11-06")  # Friday
 
-    monday = _staleness(data, "2026-12-21")
-    assert monday.returncode == 0, monday.stderr
-    assert "newest date 2026-12-18 is 3 calendar day(s)" in monday.stdout
+    sunday = _staleness(data, "2026-11-08")
+    assert sunday.returncode == 0, sunday.stderr
+    assert "newest data date 2026-11-06 is 0 business day(s)" in sunday.stdout
 
-    tuesday = _staleness(data, "2026-12-22")
-    assert tuesday.returncode == 0, tuesday.stderr
-    assert "is 4 calendar day(s)" in tuesday.stdout
+    thursday = _staleness(data, "2026-11-12")
+    assert thursday.returncode == 0, thursday.stderr
+    assert "is 4 business day(s)" in thursday.stdout
 
-    wednesday = _staleness(data, "2026-12-23")
-    assert wednesday.returncode == 1
-    assert "stale collection" in wednesday.stderr
-    assert "2026-12-18" in wednesday.stderr
-    assert "5 calendar days" in wednesday.stderr
-    assert "limit is 4 days" in wednesday.stderr
-    assert "::error::staleness check failed" in wednesday.stdout
+    for late in ("2026-11-13", "2026-11-14"):  # Friday, and the weekend after it
+        stale = _staleness(data, late)
+        assert stale.returncode == 1
+        assert "stale collection" in stale.stderr
+        assert "2026-11-06, 5 business days before" in stale.stderr
+        assert "limit is 4" in stale.stderr
+        assert "::error::staleness check failed" in stale.stdout
 
 
-def test_staleness_uses_the_newest_collection_date(tmp_path: Path) -> None:
+# TSX closures on weekdays: Boxing Day 2026 falls on a Saturday and is observed
+# on Monday the 28th.
+_CHRISTMAS = frozenset({date(2026, 12, 25), date(2026, 12, 28), date(2027, 1, 1)})
+_EASTER = frozenset({date(2027, 3, 26)})  # Good Friday; the TSX trades on Easter Monday
+
+
+def _weekdays(first: date, last: date) -> list[date]:
+    days = [first + timedelta(days=offset) for offset in range((last - first).days + 1)]
+    return [day for day in days if day.weekday() < 5]
+
+
+def _trading_day_before(day: date, closed: frozenset[date], lag: int) -> date:
+    while lag:
+        day -= timedelta(days=1)
+        if day.weekday() < 5 and day not in closed:
+            lag -= 1
+    return day
+
+
+@pytest.mark.parametrize(
+    ("first", "last", "closed", "weekdays"),
+    [
+        (date(2026, 12, 21), date(2027, 1, 8), _CHRISTMAS, 15),
+        (date(2027, 3, 22), date(2027, 4, 2), _EASTER, 10),
+    ],
+    ids=["christmas-and-new-year", "easter"],
+)
+@pytest.mark.parametrize("lag", [1, 2], ids=["one-day-lag", "a-day-late"])
+def test_market_closures_raise_no_false_alarm(
+    tmp_path: Path, first: date, last: date, closed: frozenset[date], weekdays: int, lag: int
+) -> None:
+    runs = _weekdays(first, last)
+    assert len(runs) == weekdays
+    for today in runs:
+        # Each run sees the store as the collection of that day leaves it.
+        _seed_day(tmp_path / "data", _trading_day_before(today, closed, lag).isoformat())
+        result = _staleness(tmp_path / "data", today.isoformat())
+        assert result.returncode == 0, f"{today}: {result.stderr}"
+
+
+def test_a_collection_that_stops_before_christmas_is_still_noticed(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    _seed_day(data, "2026-12-22")
+    assert _staleness(data, "2026-12-28").returncode == 0
+    assert _staleness(data, "2026-12-29").returncode == 1
+
+
+def test_staleness_uses_the_newest_data_date(tmp_path: Path) -> None:
     data = tmp_path / "data"
     _seed_day(data, "2026-12-10", issuer="synthetic", ticker="SYNA")
     _seed_day(data, "2026-12-18", issuer="bmo", ticker="ZBML")
@@ -533,41 +675,32 @@ def test_staleness_uses_the_newest_collection_date(tmp_path: Path) -> None:
 
     fresh = _staleness(data, "2026-12-22")
     assert fresh.returncode == 0, fresh.stderr
-    assert "newest date 2026-12-18" in fresh.stdout
-
-    stale = _staleness(data, "2026-12-23")
-    assert stale.returncode == 1
-    assert "2026-12-18" in stale.stderr
+    assert "newest data date 2026-12-18" in fresh.stdout
 
 
-def test_staleness_is_skipped_on_weekend_runs(tmp_path: Path) -> None:
+def test_fetch_dates_and_future_dates_do_not_hide_a_stall(tmp_path: Path) -> None:
     data = tmp_path / "data"
-    _seed_day(data, "2026-11-01")
+    _seed_day(data, "2026-12-10")
+    # A quarterly PDF states no date to the store, so it sits under its fetch date.
+    _seed_day(data, "2026-12-22", ticker="SYNQ", stated=False)
+    _seed_day(data, "2027-12-10", ticker="SYNB")
 
-    saturday = _staleness(data, "2026-12-19")
-    assert saturday.returncode == 0, saturday.stderr
-    assert "skipped" in saturday.stdout
-    assert "weekend" in saturday.stdout
-
-    sunday = _staleness(data, "2026-12-20")
-    assert sunday.returncode == 0, sunday.stderr
-    assert "skipped" in sunday.stdout
-
-
-def test_weekday_run_with_no_collection_date_fails_clearly(tmp_path: Path) -> None:
-    data = tmp_path / "data"
-    (data / "raw").mkdir(parents=True)
-
-    result = _staleness(data, "2026-12-21")
+    result = _staleness(data, "2026-12-22")
     assert result.returncode == 1
-    assert "no dated collection directory" in result.stderr
-    assert "::error::staleness check failed" in result.stdout
+    assert "newest data date in the data repository is 2026-12-10" in result.stderr
 
-    missing_raw = tmp_path / "empty-data"
-    missing_raw.mkdir()
-    result = _staleness(missing_raw, "2026-12-21")
-    assert result.returncode == 1
-    assert "no dated collection directory" in result.stderr
+
+def test_a_store_without_any_data_date_fails_clearly(tmp_path: Path) -> None:
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    undated = tmp_path / "undated"
+    _seed_day(undated, "2026-12-21", stated=False)
+
+    for data in (empty, undated):
+        result = _staleness(data, "2026-12-21")
+        assert result.returncode == 1
+        assert "no file with a stated data date" in result.stderr
+        assert "::error::staleness check failed" in result.stdout
 
 
 def test_staleness_rejects_bad_arguments(tmp_path: Path) -> None:
@@ -651,20 +784,20 @@ def test_collect_workflow_alert_steps_open_on_failure_or_timeout_and_close_on_su
     )
 
 
-def test_collect_workflow_checks_staleness_after_data_checkout() -> None:
+def test_collect_workflow_judges_freshness_only_after_collecting() -> None:
     steps = _steps(_load_workflow(COLLECT_WORKFLOW), "collect")
-    staleness = [step for step in steps if step.get("run") == "ops/check_staleness.sh data"]
-    assert len(staleness) == 1
-    assert "if" not in staleness[0]
+    [staleness] = [step for step in steps if "check_staleness" in step.get("run", "")]
+    [collect] = [step for step in steps if "ops/actions_collect.sh" in step.get("run", "")]
+    opener, _ = _alert_steps(steps)
 
-    data_checkout = next(
-        step
-        for step in steps
-        if step.get("uses") == f"actions/checkout@{ACTION_PINS['actions/checkout']}"
-        and step.get("with", {}).get("path") == "data"
-    )
-    collect_step = next(step for step in steps if "ops/actions_collect.sh" in step.get("run", ""))
-    assert steps.index(data_checkout) < steps.index(staleness[0]) < steps.index(collect_step)
+    assert staleness["run"] == "ops/check_staleness.sh data"
+    assert steps.index(collect) < steps.index(staleness) < steps.index(opener)
+    # Nothing about freshness can hold the collection back, and a failed
+    # collection does not hide a stale store.
+    assert "if" not in collect
+    assert collect["id"] == "collect"
+    assert staleness["if"] == "${{ !cancelled() && steps.collect.outcome != 'skipped' }}"
+    assert "continue-on-error" not in staleness
 
 
 def test_pages_workflow_grants_issues_write_only_to_the_build_job() -> None:

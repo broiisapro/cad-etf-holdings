@@ -1,6 +1,8 @@
 #!/bin/bash
-# Fail a scheduled collection when the data repository's newest collection
-# date has not moved for too long.
+# Fail a scheduled run when the data repository's newest data date has not
+# moved for too long. It runs after the collection, on what that left behind,
+# so a stale store is reported but never keeps the daily files from being
+# fetched (issue #261).
 #
 # Usage: ops/check_staleness.sh DATA_CHECKOUT [TODAY]
 #
@@ -8,11 +10,19 @@
 #                  standard raw/<issuer>/<ticker>/<YYYY-MM-DD>/ layout
 #   TODAY          YYYY-MM-DD; defaults to today in America/Toronto
 #
-# A weekday run fails when the newest date directory under raw/ is more than
-# 4 calendar days before TODAY (or when there is none). Weekend runs skip the
-# check. A stale store exits 1 with a clear message and an Actions ::error::
-# annotation so the collect job and its failure alert both go red. Written
-# for Linux and macOS: no GNU-only options, no `date -d`.
+# Only dates the issuer stated count (as_of_hint in the sidecar). A file without
+# one, such as a quarterly PDF, is stored under the day it was fetched and says
+# nothing about how current the data is. Dates after TODAY are ignored.
+#
+# The age is counted in business days, Monday to Friday, so a weekend adds
+# nothing. The limit of 4 replaces a holiday calendar: 1 day for the normal
+# publication lag, 2 for the longest run of TSX weekday closures (Christmas and
+# Boxing Day; New Year and Good Friday close one day each) and 1 for a file
+# that comes out a day late.
+#
+# A stale store, or one without any stated date, exits 1 with a clear message
+# and an Actions ::error:: annotation so the collect job and its failure alert
+# both go red. Written for Linux and macOS: no GNU-only options, no `date -d`.
 set -euo pipefail
 
 usage() {
@@ -32,6 +42,7 @@ fi
 DATA_ARG="$1"
 TODAY="${2:-}"
 DATE_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+LIMIT_BUSINESS_DAYS=4
 
 if [ ! -d "$DATA_ARG" ]; then
     fail "data checkout not found: $DATA_ARG"
@@ -61,35 +72,43 @@ days_from_civil() {
     echo $((era * 146097 + doe - 719468))
 }
 
-TODAY_DAYS="$(days_from_civil "${TODAY:0:4}" "${TODAY:5:2}" "${TODAY:8:2}")"
-# 1970-01-01 was a Thursday; 0 = Sunday, 6 = Saturday.
-WEEKDAY=$(((TODAY_DAYS + 4) % 7))
-if [ "$WEEKDAY" -eq 0 ] || [ "$WEEKDAY" -eq 6 ]; then
-    echo "etfh: staleness check skipped: $TODAY is a weekend (weekday runs only)"
-    exit 0
-fi
+# Weekdays after day number $1 up to and including day number $2.
+business_days_between() {
+    local day count=0 weekday
+    for ((day = $1 + 1; day <= $2; day++)); do
+        # 1970-01-01 was a Thursday; 0 = Sunday, 6 = Saturday.
+        weekday=$(((day + 4) % 7))
+        if [ "$weekday" -ne 0 ] && [ "$weekday" -ne 6 ]; then
+            count=$((count + 1))
+        fi
+    done
+    echo "$count"
+}
 
 NEWEST=""
 if [ -d "$RAW" ]; then
+    # find reports grep's "no match" as a failure; an empty result is handled below.
     NEWEST="$(
-        find "$RAW" -mindepth 3 -maxdepth 3 -type d \
-            -name '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' -print 2>/dev/null |
-            sed 's#.*/##' | sort | tail -n 1
+        { find "$RAW" -mindepth 4 -maxdepth 4 -type f -name '*.meta.json' \
+            -exec grep -hoE '"as_of_hint": *"[0-9]{4}-[0-9]{2}-[0-9]{2}"' {} + || true; } |
+            sed -e 's/"$//' -e 's/.*"//' |
+            awk -v today="$TODAY" '($0 "") <= (today "")' | sort | tail -n 1
     )"
 fi
 
 if [ -z "$NEWEST" ]; then
-    echo "etfh: error: stale collection: no dated collection directory found under $DATA/raw (expected raw/<issuer>/<ticker>/<YYYY-MM-DD>/)" >&2
-    echo "::error::staleness check failed: the data repository has no collection date (weekday run on $TODAY)"
+    echo "etfh: error: stale collection: no file with a stated data date up to $TODAY found under $DATA/raw (expected raw/<issuer>/<ticker>/<YYYY-MM-DD>/*.meta.json)" >&2
+    echo "::error::staleness check failed: the data repository has no data date up to $TODAY"
     exit 1
 fi
 
 NEWEST_DAYS="$(days_from_civil "${NEWEST:0:4}" "${NEWEST:5:2}" "${NEWEST:8:2}")"
-AGE=$((TODAY_DAYS - NEWEST_DAYS))
-if [ "$AGE" -gt 4 ]; then
-    echo "etfh: error: stale collection: newest collection date in the data repository is $NEWEST, $AGE calendar days before $TODAY (limit is 4 days on weekday runs)" >&2
-    echo "::error::staleness check failed: newest collection date is $NEWEST ($AGE calendar days old on $TODAY)"
+TODAY_DAYS="$(days_from_civil "${TODAY:0:4}" "${TODAY:5:2}" "${TODAY:8:2}")"
+AGE="$(business_days_between "$NEWEST_DAYS" "$TODAY_DAYS")"
+if [ "$AGE" -gt "$LIMIT_BUSINESS_DAYS" ]; then
+    echo "etfh: error: stale collection: newest data date in the data repository is $NEWEST, $AGE business days before $TODAY (limit is $LIMIT_BUSINESS_DAYS)" >&2
+    echo "::error::staleness check failed: newest data date is $NEWEST ($AGE business days old on $TODAY)"
     exit 1
 fi
 
-echo "etfh: collection freshness ok: newest date $NEWEST is $AGE calendar day(s) before $TODAY"
+echo "etfh: collection freshness ok: newest data date $NEWEST is $AGE business day(s) before $TODAY"

@@ -57,7 +57,7 @@ uv run etfh sync-raw --from tests/fixtures/raw_synthetic --to /tmp/etfh-raw-copy
 
 `etfh build` is a full rebuild: the same raw store produces byte-identical Parquet. `owners` and `trends` leave quarterly top-holdings lists out of complete totals and turnover, and flag them where shown. `export` and `dataset build` write aggregates only, never holdings rows, names or individual weights; the dataset adds CSV and Parquet tables, a data dictionary, a manifest and `SHA256SUMS`.
 
-The dashboard has six tabs: the original four tabs (Fund, This week, Overlap and Heatmap), plus Owners and Trends.
+The dashboard has six tabs: Fund, This week, Overlap, Heatmap, Owners and Trends.
 
 ```bash
 ETFH_DB=/tmp/etfh/etfh.duckdb uv run streamlit run etfh/dashboard/app.py
