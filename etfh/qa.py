@@ -12,10 +12,11 @@ source kind, never from weight-sum heuristics.
 
 Non-security rows never count toward the unmatched share: cash, FX and
 derivative rows (D33), the documented balancing lines such as "Other Assets
-less Liabilities" (D80c) and physical commodity holdings flagged with the
-parser's ``commodity_quantity`` note (D82). The last two are also counted on
-their own report lines, so their weight is visible without inflating the
-unmatched share.
+less Liabilities" (D80c), physical commodity holdings flagged with the parser's
+``commodity_quantity`` note (D82) and crypto assets held directly, flagged with
+its ``physical_crypto`` note (D107). The last three are also counted on their
+own report lines, so their weight is visible without inflating the unmatched
+share.
 
 Fund metrics (D66, interfaces wave 06 §4) get their own section: how many
 metrics inputs were included or excluded, how many funds have metrics, the
@@ -61,6 +62,7 @@ Rules the report and exit code encode:
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date
 from statistics import median
@@ -103,7 +105,15 @@ _QUALITY_QUARTERLY = "quarterly"
 _QUALITY_KINDS = (_QUALITY_DAILY, _QUALITY_QUARTERLY)
 _MAX_WORST_FUNDS = 10
 _NON_SECURITY_CLASSES = ("cash", "fx", "derivative")
-_COMMODITY_CHECK = "commodity_quantity"
+_COMMODITY_CLASS = "commodity"
+_CRYPTO_CLASS = "crypto"
+#: Asset class of a physical holding -> the parser note that has to back it
+#: (D82, D107). A row is a non-security line only with both, so a commodity fund
+#: unit or a crypto company never drops out of the unmatched share.
+_PHYSICAL_CHECKS = {
+    _COMMODITY_CLASS: "commodity_quantity",
+    _CRYPTO_CLASS: "physical_crypto",
+}
 _BALANCING_NAMES = list(BALANCING_LINE_NAMES)
 #: Checks only the fund-metrics validator emits (interfaces wave 06 §4). They
 #: identify a metrics source even when its recorded kind predates ``fund_metrics``
@@ -254,6 +264,7 @@ class QaSummary:
     asof: date | None = None
     balancing_lines: LineUsage = field(default_factory=LineUsage)
     physical_commodity_lines: LineUsage = field(default_factory=LineUsage)
+    physical_crypto_lines: LineUsage = field(default_factory=LineUsage)
     tables_missing: bool = False
 
 
@@ -267,33 +278,39 @@ def _balancing_predicate(column: str) -> str:
     return rf"lower(trim(regexp_replace({column}, '\s+', ' ', 'g'))) NOT IN ({names})"
 
 
-def _commodity_predicate(class_column: str, sha_column: str) -> str:
-    """SQL predicate that is true for rows that are not physical commodity lines (D82)."""
-    return (
-        f"NOT (lower({class_column}) = 'commodity' AND {sha_column} IN "
-        f"(SELECT raw_file_sha256 FROM qa_events WHERE \"check\" = '{_COMMODITY_CHECK}'))"
+def _physical_predicate(class_column: str, sha_column: str) -> str:
+    """SQL predicate that is true for rows that are not physical lines (D82, D107)."""
+    return " AND ".join(
+        f"NOT (lower({class_column}) = '{asset_class}' AND {sha_column} IN "
+        f"(SELECT raw_file_sha256 FROM qa_events WHERE \"check\" = '{check}'))"
+        for asset_class, check in _PHYSICAL_CHECKS.items()
     )
 
 
-def _commodity_shas(con: duckdb.DuckDBPyConnection) -> frozenset[str]:
-    """SHAs whose parser recorded a ``commodity_quantity`` note (D82)."""
-    try:
-        frame = con.execute(
-            'SELECT DISTINCT raw_file_sha256 FROM qa_events WHERE "check" = ?',
-            [_COMMODITY_CHECK],
-        ).pl()
-    except duckdb.Error:
-        return frozenset()
-    return frozenset(str(sha) for sha in frame["raw_file_sha256"].to_list())
+def _physical_shas(con: duckdb.DuckDBPyConnection) -> dict[str, frozenset[str]]:
+    """Asset class -> SHAs whose parser recorded that class's physical note."""
+    shas: dict[str, frozenset[str]] = {}
+    for asset_class, check in _PHYSICAL_CHECKS.items():
+        try:
+            frame = con.execute(
+                'SELECT DISTINCT raw_file_sha256 FROM qa_events WHERE "check" = ?', [check]
+            ).pl()
+        except duckdb.Error:
+            return {}
+        shas[asset_class] = frozenset(str(sha) for sha in frame["raw_file_sha256"].to_list())
+    return shas
 
 
-def _commodity_mask(frame: pl.DataFrame, commodity_shas: frozenset[str]) -> pl.Series:
-    """Rows of a physical commodity file (D82): note plus the commodity asset class."""
-    if not commodity_shas:
-        return pl.Series("_commodity", [False] * frame.height, dtype=pl.Boolean)
-    return (frame["asset_class"].str.to_lowercase() == "commodity") & frame[
+def _physical_mask(
+    frame: pl.DataFrame, physical_shas: Mapping[str, frozenset[str]], asset_class: str
+) -> pl.Series:
+    """Rows of one physical class: the asset class plus the file's note."""
+    shas = physical_shas.get(asset_class)
+    if not shas:
+        return pl.Series("_physical", [False] * frame.height, dtype=pl.Boolean)
+    return (frame["asset_class"].str.to_lowercase() == asset_class) & frame[
         "raw_file_sha256"
-    ].is_in(sorted(commodity_shas))
+    ].is_in(sorted(shas))
 
 
 def _balancing_mask(frame: pl.DataFrame) -> pl.Series:
@@ -304,47 +321,45 @@ def _balancing_mask(frame: pl.DataFrame) -> pl.Series:
     return normalized.is_in(_BALANCING_NAMES)
 
 
-def _security_rows(frame: pl.DataFrame, commodity_shas: frozenset[str]) -> pl.DataFrame:
+def _security_rows(
+    frame: pl.DataFrame, physical_shas: Mapping[str, frozenset[str]]
+) -> pl.DataFrame:
     """The rows that count as securities for the unmatched share.
 
-    Cash/FX/derivative rows (D33), balancing lines (D80c) and physical
-    commodity lines (D82) are non-securities and are removed.
+    Cash/FX/derivative rows (D33), balancing lines (D80c), physical commodity
+    lines (D82) and physical crypto lines (D107) are non-securities and are
+    removed.
     """
     if frame.is_empty():
         return frame
-    cash_like = frame["asset_class"].str.to_lowercase().is_in(_NON_SECURITY_CLASSES)
-    commodity = _commodity_mask(frame, commodity_shas)
-    balancing = (
-        _balancing_mask(frame)
-        if "security_name" in frame.columns
-        else pl.Series("_balancing", [False] * frame.height, dtype=pl.Boolean)
-    )
-    return frame.filter(~cash_like & ~commodity & ~balancing)
+    non_security = frame["asset_class"].str.to_lowercase().is_in(_NON_SECURITY_CLASSES)
+    for asset_class in _PHYSICAL_CHECKS:
+        non_security = non_security | _physical_mask(frame, physical_shas, asset_class)
+    if "security_name" in frame.columns:
+        non_security = non_security | _balancing_mask(frame)
+    return frame.filter(~non_security)
 
 
-def _line_usage(frame: pl.DataFrame, commodity_shas: frozenset[str]) -> tuple[LineUsage, LineUsage]:
-    """Counts and signed weight sums for balancing and physical commodity lines.
+def _line_usage(
+    frame: pl.DataFrame, physical_shas: Mapping[str, frozenset[str]]
+) -> tuple[LineUsage, LineUsage, LineUsage]:
+    """Counts and signed weight sums for balancing and physical lines.
 
-    Returns ``(balancing, physical_commodity)``. A row is counted once: a
-    commodity row is matched by its file-level note and asset class, a
-    balancing row by its documented name. Both are non-security rows.
+    Returns ``(balancing, physical_commodity, physical_crypto)``. A row is
+    counted once: a physical row is matched by its file-level note and asset
+    class, a balancing row by its documented name. All are non-security rows.
     """
     if frame.is_empty():
-        return LineUsage(), LineUsage()
-    commodity = _commodity_mask(frame, commodity_shas)
-    balancing = ~commodity & _balancing_mask(frame)
-    commodity_rows = frame.filter(commodity)
-    balancing_rows = frame.filter(balancing)
-    return (
-        LineUsage(
-            rows=balancing_rows.height,
-            weight_sum=float(balancing_rows["weight"].sum()),
-        ),
-        LineUsage(
-            rows=commodity_rows.height,
-            weight_sum=float(commodity_rows["weight"].sum()),
-        ),
-    )
+        return LineUsage(), LineUsage(), LineUsage()
+    commodity = _physical_mask(frame, physical_shas, _COMMODITY_CLASS)
+    crypto = _physical_mask(frame, physical_shas, _CRYPTO_CLASS)
+    balancing = ~commodity & ~crypto & _balancing_mask(frame)
+    return _usage(frame, balancing), _usage(frame, commodity), _usage(frame, crypto)
+
+
+def _usage(frame: pl.DataFrame, mask: pl.Series) -> LineUsage:
+    rows = frame.filter(mask)
+    return LineUsage(rows=rows.height, weight_sum=float(rows["weight"].sum()))
 
 
 _LATEST_INCLUDED_CTE = """
@@ -417,9 +432,10 @@ def unmatched_shares(con: duckdb.DuckDBPyConnection, asof: date | None = None) -
     In both cases ``unmatched`` is the sum of ``abs(weight)`` over rows with a
     null ``security_id`` that are securities, and ``total`` is the same sum over
     every security row. Cash/FX/derivative rows (D33), balancing lines (D80c)
-    and physical commodity lines (D82) are non-securities and count in neither.
-    The share is 0 when the total is 0. Returns the columns ``fund_ticker,
-    as_of_date, source_id, unmatched_weight, total_weight, share``.
+    and physical commodity and crypto lines (D82, D107) are non-securities and
+    count in neither. The share is 0 when the total is 0. Returns the columns
+    ``fund_ticker, as_of_date, source_id, unmatched_weight, total_weight,
+    share``.
     """
     if asof is not None:
         return _unmatched_shares_asof(con, asof)
@@ -433,12 +449,12 @@ def unmatched_shares(con: duckdb.DuckDBPyConnection, asof: date | None = None) -
                    WHERE h.security_id IS NULL
                      AND lower(h.asset_class) NOT IN ('cash', 'fx', 'derivative')
                      AND {_balancing_predicate("h.security_name")}
-                     AND {_commodity_predicate("h.asset_class", "h.raw_file_sha256")}
+                     AND {_physical_predicate("h.asset_class", "h.raw_file_sha256")}
                ), 0.0) AS unmatched_weight,
                COALESCE(SUM(ABS(h.weight)) FILTER (
                    WHERE lower(h.asset_class) NOT IN ('cash', 'fx', 'derivative')
                      AND {_balancing_predicate("h.security_name")}
-                     AND {_commodity_predicate("h.asset_class", "h.raw_file_sha256")}
+                     AND {_physical_predicate("h.asset_class", "h.raw_file_sha256")}
                ), 0.0) AS total_weight
         FROM holdings h
         JOIN latest v
@@ -461,18 +477,20 @@ def unmatched_shares(con: duckdb.DuckDBPyConnection, asof: date | None = None) -
 def _unmatched_shares_asof(con: duckdb.DuckDBPyConnection, asof: date) -> pl.DataFrame:
     """One row per fund for the version analytics selects as of ``asof``."""
     rows: list[dict[str, object]] = []
-    commodity_shas = _commodity_shas(con)
+    physical_shas = _physical_shas(con)
     for fund in analytics.funds_available(con):
         selected = analytics.holdings_asof(con, fund, asof)
         if selected.is_empty():
             continue
-        rows.append(_asof_share_row(selected, commodity_shas))
+        rows.append(_asof_share_row(selected, physical_shas))
     return pl.DataFrame(rows, schema=_SHARE_SCHEMA)
 
 
-def _asof_share_row(selected: pl.DataFrame, commodity_shas: frozenset[str]) -> dict[str, object]:
+def _asof_share_row(
+    selected: pl.DataFrame, physical_shas: Mapping[str, frozenset[str]]
+) -> dict[str, object]:
     """The unmatched share of one analytics-selected holdings frame."""
-    securities = _security_rows(selected, commodity_shas)
+    securities = _security_rows(selected, physical_shas)
     unmatched_weight = float(
         securities.filter(pl.col("security_id").is_null())["weight"].abs().sum()
     )
@@ -837,19 +855,19 @@ def summarize(
                 "SELECT count(*) FROM holdings WHERE security_id IS NULL "
                 "AND lower(asset_class) NOT IN ('cash', 'fx', 'derivative') "
                 f"AND {_balancing_predicate('security_name')} "
-                f"AND {_commodity_predicate('asset_class', 'raw_file_sha256')}"
+                f"AND {_physical_predicate('asset_class', 'raw_file_sha256')}"
             ).fetchone()
             example_rows = con.execute(
                 "SELECT fund_ticker, security_name FROM holdings WHERE security_id IS NULL "
                 "AND lower(asset_class) NOT IN ('cash', 'fx', 'derivative') "
                 f"AND {_balancing_predicate('security_name')} "
-                f"AND {_commodity_predicate('asset_class', 'raw_file_sha256')} "
+                f"AND {_physical_predicate('asset_class', 'raw_file_sha256')} "
                 "ORDER BY fund_ticker, security_name, weight DESC LIMIT 10"
             ).fetchall()
             measured = _measured_holdings(con)
         else:
             asof_frame = _asof_holdings(con, asof)
-            asof_securities = _security_rows(asof_frame, _commodity_shas(con))
+            asof_securities = _security_rows(asof_frame, _physical_shas(con))
             unmatched_only = asof_securities.filter(pl.col("security_id").is_null())
             unmatched_row = (unmatched_only.height,)
             example_rows = [
@@ -865,7 +883,9 @@ def summarize(
         shares_frame = unmatched_shares(con)
         if asof is not None:
             shares_frame = unmatched_shares(con, asof)
-        balancing_lines, physical_commodity_lines = _line_usage(measured, _commodity_shas(con))
+        balancing_lines, physical_commodity_lines, physical_crypto_lines = _line_usage(
+            measured, _physical_shas(con)
+        )
     except duckdb.Error:
         return _missing_tables()
 
@@ -929,6 +949,7 @@ def summarize(
         asof=asof,
         balancing_lines=balancing_lines,
         physical_commodity_lines=physical_commodity_lines,
+        physical_crypto_lines=physical_crypto_lines,
     )
 
 
@@ -1174,6 +1195,11 @@ def render(summary: QaSummary) -> str:
             f"physical commodity lines: {summary.physical_commodity_lines.rows} rows, "
             f"Σ weight {summary.physical_commodity_lines.weight_sum:.4f}"
         )
+    if summary.physical_crypto_lines.rows:
+        lines.append(
+            f"physical crypto lines: {summary.physical_crypto_lines.rows} rows, "
+            f"Σ weight {summary.physical_crypto_lines.weight_sum:.4f}"
+        )
     if summary.unmatched_shares:
         lines.append("unmatched weight share (included files):")
         for quality in summary.unmatched_quality:
@@ -1278,6 +1304,7 @@ def render_markdown(summary: QaSummary) -> str:
     lines.append(f"**Unmatched securities:** {summary.unmatched_rows} row(s)")
     lines.append(f"**Balancing lines:** {summary.balancing_lines.rows} row(s)")
     lines.append(f"**Physical commodity lines:** {summary.physical_commodity_lines.rows} row(s)")
+    lines.append(f"**Physical crypto lines:** {summary.physical_crypto_lines.rows} row(s)")
 
     if summary.excluded_files:
         lines.append("")
@@ -1451,6 +1478,10 @@ def render_json(summary: QaSummary) -> str:
             "physical_commodity": {
                 "rows": summary.physical_commodity_lines.rows,
                 "weight_sum": summary.physical_commodity_lines.weight_sum,
+            },
+            "physical_crypto": {
+                "rows": summary.physical_crypto_lines.rows,
+                "weight_sum": summary.physical_crypto_lines.weight_sum,
             },
         },
         "unmatched_shares": {
