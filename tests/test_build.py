@@ -343,6 +343,7 @@ def test_selected_parser_notes_become_info_events(
         "declared_unit=percent",
         "weight_decimals=2",
         "partial_list=true",
+        "physical_crypto=Physical Bitcoin",
         "weight_capped_percent=101",
         "commodity_quantity=128,450 oz; 10,000 oz",
         "exchange_codes=CN,LN,US",
@@ -377,7 +378,7 @@ def test_selected_parser_notes_become_info_events(
         ("commodity_quantity", "info", "128,450 oz; 10,000 oz", False),
         ("exchange_codes", "info", "CN,LN,US", False),
         ("partial_list", "info", "true", False),
-        ("weight_capped_percent", "info", "101", False),
+        ("physical_crypto", "info", "Physical Bitcoin", False),
     ]
     status = _query(tmp_path / "out", "SELECT status FROM file_versions")
     assert status["status"].to_list() == ["included"]

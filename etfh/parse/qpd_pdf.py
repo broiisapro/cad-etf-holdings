@@ -34,6 +34,8 @@ A holding that is physical bullion ("Gold Bars", "Silver Bullion (1,250 oz)")
 is classed ``commodity``, and the file records the same ``commodity_quantity=``
 note as a daily commodity feed, listing those holdings as printed. QA then
 reports the lines as physical commodities, not as unmatched securities (D82).
+A crypto asset held directly ("Physical Bitcoin") is handled the same way, as
+class ``crypto`` with a ``physical_crypto=`` note (D107).
 """
 
 from __future__ import annotations
@@ -51,6 +53,7 @@ from zoneinfo import ZoneInfo
 import pdfplumber
 import polars as pl
 
+from etfh.parse._physical import CRYPTO_CLASS, crypto_note, is_physical_crypto
 from etfh.registry import Source, load_sources
 from etfh.schema import WEIGHT_BOUND
 from etfh.types import FileFormat, ParsedFile, RawFile, SourceKind
@@ -668,6 +671,8 @@ def _is_bullion(name: str) -> bool:
 def _asset_class(name: str) -> str:
     if _is_bullion(name):
         return "commodity"
+    if is_physical_crypto(_NOTE_MARKS.sub("", name)):
+        return CRYPTO_CLASS
     lowered = name.lower()
     if re.match(r"^cash\b", lowered):
         return "cash"
@@ -1354,6 +1359,9 @@ class QpdPdfParser:
         bullion = [name for name, kind in zip(names, classes, strict=True) if kind == "commodity"]
         if bullion:
             notes.append(f"commodity_quantity={'; '.join(bullion)}")
+        crypto = crypto_note(names, classes)
+        if crypto is not None:
+            notes.append(crypto)
         if stated_total is not None and not omit_stated_total:
             stated_total_fraction = stated_total / 100.0
             notes.append(f"stated_total_fraction={stated_total_fraction:.10g}")
