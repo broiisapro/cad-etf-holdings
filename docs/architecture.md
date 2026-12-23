@@ -55,10 +55,11 @@ Three scheduled workflows run outside the laptop:
 private data repo (broiisapro/cad-etf-holdings-data)
    ^  raw/ and .etfh/quarterly_checks.json, pushed by the collect job (deploy key)
    │
-collect.yml ──> staleness check ──> daily collect · collect-aum · verify · push
+collect.yml ──> daily collect · collect-aum · verify · push
              ──> due quarterly (time budget) · verify · push
-             ──> sources --health · build · qa · export
-             ──> ops-alert issues; derived aggregates only as artifacts (D77)
+             ──> sources --health (source alerts) · build · qa · export
+             ──> freshness check ──> ops-alert issues
+             ──> derived aggregates only as artifacts (D77)
 
 pages.yml   ──> ops/build_digest.sh demo|real ──> actions/deploy-pages
 dataset.yml ──> synthetic dataset artifact · real dataset release (off)
@@ -74,7 +75,7 @@ etfh/
   types.py          RawFile, ParsedFile, Collector & Parser protocols, SourceKind enums
   registry.py       load sources.yaml / funds.csv (pydantic v2), terms gate
   http.py           PoliteClient: per-host limiter, robots cache, tenacity retries,
-                    conditional GET, optional request headers, gate re-check
+                    checked redirects, conditional GET, request headers, gate re-check
   storage.py        raw-store layout, write/iter raw files, sidecar metadata, SHA-256
   rawcheck.py       verify_raw_store and sync_raw_store (both-or-neither pairs,
                     conflicts never overwritten); `python -m etfh.rawcheck verify|sync`
@@ -89,14 +90,17 @@ etfh/
   collect/          one module per issuer; *_qpd.py for disclosures; universe.py
                     (fund-list discovery); _evolve_page.py (one page request a day)
   parse/            one module per issuer format; qpd_pdf.py for disclosure tables;
-                    purpose_metrics.py reads NAV/AUM out of stored purpose_daily files
+                    purpose_metrics.py reads NAV/AUM out of stored purpose_daily files;
+                    _physical.py names directly held crypto
   secmaster/        identifiers.py, resolve.py, overrides.py, names.py, bondkey.py
-                    (coupon/maturity proposals), review.py, openfigi.py (cached, opt-in)
+                    (coupon/maturity proposals), evidence.py (may a bare name take a
+                    stock?), review.py, openfigi.py (cached, opt-in)
   validate.py       file-level checks → qa_events; balancing-line and commodity predicates
   build.py          rebuild DuckDB from raw store; versions; changes; sources;
                     fund_metrics; review reports; diverts prices and metrics files
   qa.py             QA summary, markdown report and exit status
-  analytics.py      overlap, top-10, Herfindahl, breakdowns, metrics_asof, flows
+  analytics.py      overlap, top-10, Herfindahl, breakdowns, metrics_asof, flows,
+                    and the one staleness rule (is_stale)
   ownership.py      funds holding a security, at a date or over a range
   trends.py         daily concentration, turnover and pair overlap series
   flowcheck.py      warnings on fund metrics and flow estimates
@@ -146,7 +150,7 @@ tests/
 - **`RawFile`** (frozen dataclass): `source_id`, `issuer`, `fund_ticker`, `as_of_hint: date | None`, `fetched_at: datetime (UTC)`, `url`, `path`, `sha256`, `content_type`, `ext`.
 - **`Collector` protocol:** `source_id: str`; `fetch(fund: Fund, date: date, client: PoliteClient, store: RawStore) -> list[RawFile]`. A collector never bypasses `PoliteClient`.
 - **`Parser` protocol:** `formats: frozenset[str]`; `can_parse(raw: RawFile) -> bool`; `parse(raw: RawFile) -> ParsedFile` where `ParsedFile` carries `as_of_date`, optional `published_at`, the `HoldingsFrame` (Polars) and parser notes. Weight unit is declared by the parser, not guessed. Metrics parsers return `ParsedFundMetrics` instead.
-- **`HoldingsFrame` schema** (columns, all in the normalized `holdings` table): `fund_ticker`, `as_of_date`, `known_at`, `file_version`, `security_id` (nullable), `security_name`, `security_ticker`, `exchange` (MIC), `isin`, `cusip`, `asset_class`, `sector`, `country`, `currency`, `weight` (fraction), `shares`, `market_value`, `source_id`, `raw_file_sha256`.
+- **`HoldingsFrame` schema** (columns, all in the normalized `holdings` table): `fund_ticker`, `as_of_date`, `known_at`, `file_version`, `security_id` (nullable), `security_name`, `security_ticker`, `exchange` (MIC), `isin`, `cusip`, `asset_class`, `sector`, `country`, `currency`, `weight` (fraction of net asset value), `shares`, `market_value`, `source_id`, `raw_file_sha256`.
 - **`known_at`:** fetch time for daily files; the stated publication date for disclosures when one is stated, otherwise fetch time.
 
 ## 5. Point-in-time model
@@ -156,6 +160,13 @@ tests/
 - **Change detection** compares consecutive `as_of_date`s per fund (latest version of each), emitting `add`, `drop`, and `weight_change` rows above a configurable threshold.
 - **Events** (`etfh.events`) walk the same versions in `known_at` order and emit an add/increase only when the version that first shows it was known on its `known_date`; a republished version never duplicates an event.
 - **The weekly digest** selects two snapshots the same way, at the week-start and week-end cutoffs, and never reads `holdings_changes`.
+- **Stale portfolios.** The as-of query returns the newest version however old it is, so
+  `analytics.is_stale(as_of_date, asof)` says whether it still counts as current. A daily
+  portfolio is stale after more than 5 business days (Monday to Friday, the limit source
+  health uses). A quarterly list is stale once the list two quarter-ends later should be
+  published (60 days) and collected (7 days): 31 March goes stale on 6 December,
+  30 September on 6 June. Only the two dates enter, never today's, so a fund that was
+  current on a past date still counts there (D7).
 
 ## 6. Security master
 
@@ -163,13 +174,12 @@ tests/
 time-invariant evidence only (D41): the row's own provided identifiers, its
 exchange-qualified ticker, the human-reviewed overrides file and, optionally, cached
 OpenFIGI mappings. Links are never learned from other holdings files, so a file known later
-cannot change how an earlier file's rows resolve. Overrides always win; the rest of the
-order is:
+cannot change how an earlier file's rows resolve. Every override carries the reviewer and the
+review date. The order is:
 
-1. Reviewed override in `config/security_overrides.csv`, most specific first (`isin`,
-   `cusip`, `ticker` as `MIC:TICKER`, `name` as `<fund_ticker>|<exact name>` or
-   `*|<normalized name>` for a global name override). Every override carries the reviewer
-   and the review date.
+1. Reviewed override in `config/security_overrides.csv` for a specific identifier or fund
+   row, most specific first (`isin`, `cusip`, `ticker` as `MIC:TICKER`, `name` as
+   `<fund_ticker>|<exact name>`).
 2. Cash → `CASH:<CCY>` (`CASH:XXX`, ISO 4217 "no currency", when none is stated); fx and
    derivative rows → `DERIV:<fund>:<normalized ticker or full name>`, with stable `#2`,
    `#3` suffixes when two rows in one file still collide (D33). Non-security ids count in
@@ -182,8 +192,26 @@ order is:
    trailing single-venue code into its MIC, while a country-composite code (`US`, `CN`) is
    never a venue and is used only for FIGI lookups. The same ticker on two exchanges never
    merges.
-6. Otherwise the row stays unmatched (`security_id` null) and appears in
+6. A global `*|<normalized name>` override, only for a row with no identifier evidence
+   (no valid ISIN or CUSIP, no exchange-qualified ticker, no Bloomberg code) whose name the
+   row itself supports (below).
+7. Otherwise the row stays unmatched (`security_id` null) and appears in
    `reports/unmatched.csv`.
+
+A global name is approved for one security, usually a common stock, while fixed-income and
+preferred-share lists print the same bare issuer name for its debt. `secmaster/evidence.py`
+decides from the row and the static configuration alone, strongest evidence first:
+
+- a printed coupon or year identifies one instrument, so an equal name applies in any fund;
+- a bond word that normalization drops ("Notes", "Debentures"), or a class or heading that
+  says debt or preferred shares, blocks it; a "common shares" heading allows it;
+- an equity fund allows it; a fixed-income fund (preferred-share funds included) blocks it;
+- in any other fund a daily row allows it, and so does a quarterly row under an equities
+  heading. Other quarterly rows are unclear.
+
+Unclear rows are proposed one fund at a time (`<fund_ticker>|<printed name>`, always
+`fuzzy`), so approving one writes an override for that fund only. Blocked rows are not
+proposed.
 
 Name-only rows are never merged automatically (D8, D54). The build writes
 `reports/name_proposals.csv` for each unmatched normalized name: candidates are drawn from
@@ -207,7 +235,9 @@ on disk and the mode is off by default. The cache keeps every listing of an answ
 ## 7. Validation
 
 Per file, before it enters derived tables:
-- Pandera schema: types, required columns, `weight` finite and within `[-1, 1]`.
+- Pandera schema: types, required columns, `weight` finite and within `[-3, 3]`. Weights
+  are fractions of net asset value, so a leveraged fund can hold a position above 1
+  (D107); the sum and stated-total checks decide whether a file is right.
 - Weight sums. A daily file must sum to 1 within an asset-class tolerance; a quarterly
   disclosure (a partial top-holdings list) is instead checked against the total printed in
   the document, never against 1 (D38). Any file whose weights sum to more than
@@ -220,10 +250,11 @@ Per file, before it enters derived tables:
   identifier forms (a double listing) or are identical in every parsed field; the same
   identifier repeated with different quantities is an `info` finding (`duplicate_lines`)
   and the rows stay separate.
-- Partial daily files (D52). When a parser records `partial_list=true` with evidence from
-  the source, the sum-to-1 check becomes a warning and the file is analysed as partial. A
-  partial daily file whose weights sum to at most 1.10 is admitted with its published
-  weights unchanged (D80a).
+- Partial lists (D52). When a parser records `partial_list=true` with evidence from the
+  source, a daily file's sum-to-1 check becomes a warning and the file is analysed as
+  partial. A partial list, daily (D80a) or quarterly (D107), whose weights sum to at most
+  1.10 is admitted with its published weights unchanged; a quarterly file must still match
+  its stated total when it prints one.
 - `as_of_date` not after the fetch date in America/Toronto; numeric fields parse (no stray
   `-`, `%` or thousands separators); a unit contradiction is reported only when the other
   unit actually fits.
@@ -233,10 +264,17 @@ derived tables. `etfh qa` exits 0 when every failing file is excluded and report
 the tables are missing or an errored file is not excluded, and 3 when
 `--max-unmatched-share X` is exceeded by an included daily file.
 
+Some rows are not securities and stay out of the unmatched share: cash, fx and
+derivatives, balancing lines (D80c), and physical bullion (class `commodity`, note
+`commodity_quantity`, D82) or directly held crypto (class `crypto`, note
+`physical_crypto`, D107). QA counts the last three on their own lines.
+
 ## 8. Analytics
 
-All take an `asof` date and use the as-of query in §5:
-- Pairwise overlap `Σ min(w_i, w_j)` over common `security_id`s (unmatched and non-security rows excluded), plus the list of common holdings.
+All take an `asof` date and use the as-of query and the staleness rule in §5. Results about
+funds the caller names keep a stale portfolio and flag it; counts and totals across funds
+leave it out.
+- Pairwise overlap `Σ min(w_i, w_j)` over common `security_id`s (unmatched and non-security rows excluded), plus the list of common holdings, both portfolio dates and a stale flag per side.
 - Top-10 weight, Herfindahl index `Σ w²`, number of holdings, sector and country breakdowns.
 - Changes between two dates for a fund.
 - `metrics_asof` and `flows` for fund-level NAV, shares and AUM, with the D67 estimate and its mandatory method label.
@@ -246,13 +284,15 @@ All take an `asof` date and use the as-of query in §5:
   heuristic.
 - `ownership.owners` and `ownership_history` list the funds holding a security. A value is
   `weight × AUM` only when AUM for the same date is known by then. Partial lists are excluded
-  unless asked for, and are totalled separately.
+  unless asked for, and are totalled separately. Stale funds are not owners; history names
+  them per day in `stale_funds`.
 - `trends.fund_trends` and `pair_trends` give one row per calendar as-of date; turnover is
-  null whenever either side is partial.
+  null whenever either side is partial. A stale row stays, flagged, with null figures, and
+  turnover is also null on the first current day after it.
 - `flowcheck.flow_checks` reports `aum_identity`, `shares_unit_scale`, `nav_jump`,
   `flow_residual` and `stale_factsheet` as warnings; it never changes a flow or an exit code.
-- None of these flags a portfolio as old: a source that stops delivering is carried forward.
-  `etfh sources --health` is where staleness shows.
+- The dataset (schema 2) and the CSV exports carry a `stale` column, except the dataset's
+  `flows` table, whose rows are metrics with their own dates.
 
 ## 9. Collection
 
@@ -271,8 +311,9 @@ All take an `asof` date and use the as-of query in §5:
 - Collectors prefer direct download links (CSV/XLSX/JSON/PDF). A source that needs
   JavaScript with no underlying link, or that blocks the identifiable User-Agent, is marked
   unsupported rather than worked around.
-- Redirect hops are followed without a further per-host wait or a robots check of the
-  target (a known gap).
+- **Redirects** are followed by `PoliteClient` itself. Every hop re-runs the terms gate,
+  obeys its own host's robots.txt and waits that host's interval. The interval is kept per
+  process, so two commands run back to back can reach one host sooner (a known gap).
 - **Order and budgets.** `collect --kind daily` runs first, then metrics, then the quarterly
   disclosures that are due, least recently attempted first, stopping at `--max-minutes`. A
   source is due when the newest quarter-end at least 60 days old is missing and the issuer
@@ -280,14 +321,18 @@ All take an `asof` date and use the as-of query in §5:
   minutes and the quarterly pass what is left of about 27.
 - **Refusals.** A source whose first 3 funds end in 403 or a given-up 429, with none
   answering, is not asked again in that run. Blocks are never worked around (D104).
-- **One page a day.** `evolve_daily` saves the product page it fetches, and
-  `evolve_metrics` stores that response without asking again.
+- **One page a day.** `evolve_daily` saves the product page it fetches; `evolve_metrics`
+  and `evolve_qpd` use that response without asking again.
 - **Source health.** A daily source is stale when its newest data is more than 5 business
-  days old.
+  days old, and `partial` when fewer than 80 % of the funds that ever had a file are
+  current. `funds_without_files` counts the funds that never had one.
 - **Alerting.** `ops/alert_issue.sh` keeps one `ops-alert` issue per key (`collect`, `pages`,
-  `source-<id>`); `ops/check_staleness.sh` fails a weekday run when the data repository has
-  nothing newer than 4 calendar days. It runs before collection, so after such a gap the
-  run cannot recover on its own (a known gap). A stale source alone does not fail the run.
+  `source-<id>`). It creates a missing label, and opens the issue without it if that fails.
+  A stale or partial source gets an alert but does not fail the run.
+- **Freshness.** `ops/check_staleness.sh` runs after the collection, also after a failed one,
+  so an old store never stops files being fetched. It turns the run red when the newest
+  date an issuer stated is more than 4 business days old; fetch dates of undated files do
+  not count. It looks at the whole store, so one healthy source keeps it green.
 - **Consumer mode.** `ops/sync_from_data_repo.sh` pulls the data repository, verifies, copies
   new pairs without overwriting, builds and runs QA, so the Mac need not collect.
 - **Local schedule.** `ops/install_launchd.sh` installs a `launchd` job behind
@@ -307,7 +352,9 @@ All take an `asof` date and use the as-of query in §5:
 
 ## 10. Storage
 
-- Raw store: files outside git (`./raw` by default), laid out `raw/<issuer>/<ticker>/<YYYY-MM-DD>/<fetched_at>.<ext>` with a `.meta.json` sidecar (URL, source, SHA-256, HTTP status, ETag/Last-Modified). The weekly collection pushes the same layout to the private data repository.
+- Raw store: files outside git (`./raw` by default), laid out `raw/<issuer>/<ticker>/<YYYY-MM-DD>/<fetched_at>.<ext>` with a `.meta.json` sidecar (URL, source, SHA-256, HTTP status, ETag/Last-Modified). The weekday collection pushes the same layout to the private data repository. A file that
+  would share its fetch second with another in the same directory is stamped at the next
+  free second, never an earlier one.
 - Build output: `<out>/etfh.duckdb`, `parquet/<table>.parquet` and `reports/` (`unmatched.csv`,
   `fuzzy_proposals.csv`, `name_proposals.csv`). The tables are the frozen `file_versions`,
   `holdings`, `qa_events` and `holdings_changes` plus the additive
@@ -320,6 +367,11 @@ All take an `asof` date and use the as-of query in §5:
   files, never as holdings. Price responses (`SourceKind.prices`) are diverted before the
   holdings path and get no `file_versions` row at all — they are a price cache, not a
   holdings source.
+- **Known defect.** The build parses each distinct file content once, keyed by SHA-256
+  alone. Funds that store identical bytes (a Global X fund and its other unit classes share
+  one PDF) therefore all get the first fund's rows under the first fund's ticker: it is
+  counted once per class, the others have a `file_versions` row and no holdings, and QA
+  does not report it.
 - Command state lives in `<raw>/../.etfh/`, outside the store that is synced file-for-file:
   `price_budget.json`, `quarterly_checks.json` (the only one committed to the data
   repository) and `pages/`, the day's saved Evolve pages.
@@ -334,14 +386,17 @@ All take an `asof` date and use the as-of query in §5:
   latest known by the week-end cutoff. The same version at both ends is `no_change_data`.
   Partial quarterly disclosures are removed before the choice, so they never mix into a
   comparison.
-- **Document.** `build_digest` returns a JSON-ready dict (`schema_version: 2`; version 1 is
-  still validated and rendered) with one entry
+- **Document.** `build_digest` returns a JSON-ready dict (`schema_version: 3`; versions 1
+  and 2 are still validated and rendered) with one entry
   per fund: status, portfolio dates, counts of adds/drops/weight changes, turnover
   (`0.5 · Σ|Δw|`), top-10 weight at both ends, flow-estimate sum, and the change lines when
   D79 permits security-level detail. It also carries overlap shifts for pairs present at both
   cutoffs and the file/fund accounting under `quality`. Version 2 adds `ownership` (the ten
   securities held by most funds, at both ends of the week; named only when every holder
-  discloses) and a per-fund `trend` of up to eight weekly top-10 and turnover points. Floats are rounded to 6 dp and
+  discloses) and a per-fund `trend` of up to eight weekly top-10 and turnover points.
+  Version 3 adds `stale` per fund and `quality.stale_funds`: a stale fund keeps its dated
+  row with null turnover and trend values and is left out of `ownership` and
+  `overlap_shifts`, as is a shift for a pair with a side stale at the week start. Floats are rounded to 6 dp and
   `json.dumps(doc, sort_keys=True)` is byte-stable for the same database.
   `validate_digest` rejects a malformed document before anything is rendered.
 - **Policy (D79).** `securities_disclosed` is true for an internal document, for a synthetic
