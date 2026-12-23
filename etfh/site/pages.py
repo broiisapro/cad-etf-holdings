@@ -206,7 +206,8 @@ def _funds_section(digest: WeeklyDigest, week_end: str) -> list[str]:
             "<tr>"
             f'<th scope="row">{_esc(fund.ticker)}</th>'
             f"<td>{_esc(fund.name)}</td>"
-            f"<td>{_esc(_STATUS_LABELS[fund.status])}</td>"
+            f"<td>{_esc('Stale' if fund.stale else _STATUS_LABELS[fund.status])}</td>"
+            f"<td>{_esc(fund.portfolio_date_end or EM_DASH)}</td>"
             f'<td class="num">{format_count(fund.adds)}</td>'
             f'<td class="num">{format_count(fund.drops)}</td>'
             f'<td class="num">{format_count(fund.weight_changes)}</td>'
@@ -234,6 +235,7 @@ def _funds_section(digest: WeeklyDigest, week_end: str) -> list[str]:
         '<th scope="col">Ticker</th>'
         '<th scope="col">Fund</th>'
         '<th scope="col">Status</th>'
+        '<th scope="col">Portfolio date</th>'
         '<th scope="col" class="num">Adds</th>'
         '<th scope="col" class="num">Drops</th>'
         '<th scope="col" class="num">Weight changes</th>'
@@ -257,6 +259,12 @@ def _funds_section(digest: WeeklyDigest, week_end: str) -> list[str]:
             if show_trend
             else ""
         )
+        + (
+            " A \u201cstale\u201d fund has published nothing recent enough to be current: its row "
+            "describes the portfolio of the date shown and has no turnover."
+            if any(fund.stale for fund in digest.funds)
+            else ""
+        )
         + "</p>",
         "</section>",
     ]
@@ -269,35 +277,43 @@ def _trend_cell(
     *,
     field: str,
 ) -> str:
-    if not points:
+    known = [
+        (point.week_end, value)
+        for point in points
+        if (value := _trend_value(point, field)) is not None
+    ]
+    if not known:
         return f'<td class="spark">{EM_DASH}</td>'
-    label = _trend_label(points, ticker, field=field)
-    values = [_trend_value(point, field) for point in points]
-    return f'<td class="spark">{_sparkline(points, values, week_end, label)}</td>'
+    label = _trend_label(known, ticker, field=field)
+    return f'<td class="spark">{_sparkline(known, week_end, label)}</td>'
 
 
-def _trend_value(point: TrendPoint, field: str) -> float:
+def _trend_value(point: TrendPoint, field: str) -> float | None:
     if field == "top10_weight":
         return point.top10_weight
     return point.turnover
 
 
-def _trend_label(points: Sequence[TrendPoint], ticker: str, *, field: str) -> str:
+def _trend_label(points: Sequence[tuple[date, float]], ticker: str, *, field: str) -> str:
     kind = "Top-10 weight" if field == "top10_weight" else "Turnover"
-    first = format_percent(_trend_value(points[0], field))
-    last = format_percent(_trend_value(points[-1], field))
+    first = format_percent(points[0][1])
+    last = format_percent(points[-1][1])
     if len(points) == 1:
         return f"{kind} for {ticker}: {first} (1 week)"
     return f"{kind} for {ticker} over {len(points)} weeks: {first} to {last}"
 
 
-def _sparkline(
-    points: Sequence[TrendPoint], values: Sequence[float], week_end: date, label: str
-) -> str:
+def _sparkline(points: Sequence[tuple[date, float]], week_end: date, label: str) -> str:
+    """An inline SVG of the weeks that have a value, as ``(week end, value)``.
+
+    The x position follows the week, so a series that went stale ends short of
+    the right edge, and the line is broken where weeks are missing in between.
+    """
     step = (_SPARK_WIDTH - 2 * _SPARK_PAD) / (_SPARK_WEEKS - 1)
     right = _SPARK_WIDTH - _SPARK_PAD
     inner_height = _SPARK_HEIGHT - 2 * _SPARK_PAD
-    xs = [right + (point.week_end - week_end).days / 7 * step for point in points]
+    xs = [right + (day - week_end).days / 7 * step for day, _ in points]
+    values = [value for _, value in points]
     low = min(values)
     high = max(values)
     if high == low:
@@ -308,13 +324,22 @@ def _sparkline(
             for value in values
         ]
     coordinates = list(zip(xs, ys, strict=True))
-    if len(coordinates) == 1:
-        shape = _spark_dot(coordinates[0], radius="1.75")
-    else:
-        points_attr = " ".join(f"{x:.2f},{y:.2f}" for x, y in coordinates)
-        shape = f'<polyline class="spark-line" points="{points_attr}"></polyline>' + _spark_dot(
-            coordinates[-1], radius="1.5"
-        )
+    runs: list[list[tuple[float, float]]] = []
+    previous: date | None = None
+    for (day, _), coordinate in zip(points, coordinates, strict=True):
+        if previous is None or (day - previous).days > 7:
+            runs.append([])
+        runs[-1].append(coordinate)
+        previous = day
+    shape = ""
+    for run in runs:
+        if len(run) == 1:
+            shape += _spark_dot(run[0], radius="1.75")
+            continue
+        points_attr = " ".join(f"{x:.2f},{y:.2f}" for x, y in run)
+        shape += f'<polyline class="spark-line" points="{points_attr}"></polyline>'
+    if len(runs[-1]) > 1:
+        shape += _spark_dot(coordinates[-1], radius="1.5")
     return (
         f'<svg class="sparkline" role="img" aria-label="{_esc(label)}" '
         f'viewBox="0 0 {_SPARK_WIDTH} {_SPARK_HEIGHT}" width="{_SPARK_WIDTH}" '
@@ -514,12 +539,22 @@ def _quality_section(digest: WeeklyDigest, prefix: str, week_end: str) -> list[s
         missing = f"no data this week for {without}"
     else:
         missing = "every tracked fund had data this week"
+    stale = ""
+    if quality.stale_funds:
+        named = ", ".join(
+            f"<code>{_esc(ticker)}</code> ({day.isoformat()})"
+            for ticker, day in quality.stale_funds
+        )
+        stale = (
+            "Left out of the most widely held securities and the overlap shifts because the "
+            f"last portfolio is stale: {named}. "
+        )
     return [
         '<section id="quality" aria-labelledby="quality-heading">',
         '<h2 id="quality-heading">Data quality</h2>',
         "<p>"
         f"{format_count(quality.files_included)} {included_word} included, "
-        f"{format_count(quality.files_excluded)} excluded; {missing}. "
+        f"{format_count(quality.files_excluded)} excluded; {missing}. {stale}"
         f'<a href="{prefix}data/{week_end}.json">Week data (JSON)</a>.'
         "</p>",
         "</section>",

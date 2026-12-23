@@ -8,12 +8,12 @@ lines for funds without disclosure, and identifiers/names of ownership rows
 that are counts-only. No later code path can render a hidden name or id even
 when a caller supplies a document that wrongly contains one.
 
-Schema versions 1 and 2 are accepted: v1 documents have no ``ownership`` and
-no per-fund ``trend`` (the site renders them exactly as before), while v2
-documents add both. The digest validator (``etfh.digest.validate_digest``) owns
-the full schema; this checker covers only what is rendered and raises
-``ValueError`` naming the first problem, with the digest's position in the
-input sequence.
+Schema versions 1 to 3 are accepted: v1 documents have no ``ownership`` and no
+per-fund ``trend``, v2 documents add both, and v3 documents mark stale
+portfolios (``stale`` per fund, ``quality.stale_funds``, null trend values). The
+digest validator (``etfh.digest.validate_digest``) owns the full schema; this
+checker covers only what is rendered and raises ``ValueError`` naming the first
+problem, with the digest's position in the input sequence.
 """
 
 from __future__ import annotations
@@ -34,8 +34,8 @@ __all__ = [
     "parse_digest",
 ]
 
-_SCHEMA_VERSION = 2
-_SUPPORTED_SCHEMA_VERSIONS = frozenset({1, _SCHEMA_VERSION})
+_SCHEMA_VERSION = 3
+_SUPPORTED_SCHEMA_VERSIONS = frozenset({1, 2, _SCHEMA_VERSION})
 _STATUSES = frozenset({"ok", "new_in_window", "no_change_data"})
 _CHANGE_TYPES = frozenset({"add", "drop", "weight_change"})
 
@@ -54,11 +54,11 @@ class SecurityChange:
 
 @dataclass(frozen=True)
 class TrendPoint:
-    """One week of a fund's top-10 weight and turnover trend."""
+    """One week of a fund's trend; both values are None while it was stale."""
 
     week_end: date
-    top10_weight: float
-    turnover: float
+    top10_weight: float | None
+    turnover: float | None
 
 
 @dataclass(frozen=True)
@@ -77,6 +77,8 @@ class Fund:
     flow_estimate_sum: float | None
     changes: tuple[SecurityChange, ...]
     trend: tuple[TrendPoint, ...] = ()
+    portfolio_date_end: date | None = None
+    stale: bool = False
 
 
 @dataclass(frozen=True)
@@ -109,6 +111,7 @@ class Quality:
     files_included: int
     files_excluded: int
     funds_without_data: tuple[str, ...]
+    stale_funds: tuple[tuple[str, date], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -137,9 +140,9 @@ def parse_digest(document: object, *, label: str = "digest") -> WeeklyDigest:
     where = label
     version = root.get("schema_version")
     if isinstance(version, bool) or not isinstance(version, int):
-        _fail(f"{where}.schema_version", f"must be 1 or 2, got {version!r}")
+        _fail(f"{where}.schema_version", f"must be 1, 2 or 3, got {version!r}")
     if version not in _SUPPORTED_SCHEMA_VERSIONS:
-        _fail(f"{where}.schema_version", f"must be 1 or 2, got {version!r}")
+        _fail(f"{where}.schema_version", f"must be 1, 2 or 3, got {version!r}")
 
     week_start = _date(root, "week_start", where)
     week_end = _date(root, "week_end", where)
@@ -163,11 +166,9 @@ def parse_digest(document: object, *, label: str = "digest") -> WeeklyDigest:
             _array(_field(root, "overlap_shifts", where), f"{where}.overlap_shifts")
         )
     )
-    quality = _quality(_field(root, "quality", where), f"{where}.quality")
+    quality = _quality(_field(root, "quality", where), f"{where}.quality", version=version)
     ownership = (
-        _ownership(_field(root, "ownership", where), f"{where}.ownership")
-        if version == _SCHEMA_VERSION
-        else None
+        _ownership(_field(root, "ownership", where), f"{where}.ownership") if version >= 2 else None
     )
     return WeeklyDigest(
         week_start=week_start,
@@ -198,9 +199,9 @@ def _fund(entry: object, where: str, *, version: int) -> Fund:
         else ()
     )
     trend: tuple[TrendPoint, ...] = ()
-    if version == _SCHEMA_VERSION:
+    if version >= 2:
         trend = tuple(
-            _trend_point(point, f"{where}.trend[{index}]")
+            _trend_point(point, f"{where}.trend[{index}]", nullable=version >= 3)
             for index, point in enumerate(_array(_field(obj, "trend", where), f"{where}.trend"))
         )
     return Fund(
@@ -216,11 +217,15 @@ def _fund(entry: object, where: str, *, version: int) -> Fund:
         flow_estimate_sum=_optional_number(obj, "flow_estimate_sum", where),
         changes=changes,
         trend=trend,
+        portfolio_date_end=_optional_date(obj, "portfolio_date_end", where),
+        stale=version >= 3 and _bool(obj, "stale", where),
     )
 
 
-def _trend_point(entry: object, where: str) -> TrendPoint:
+def _trend_point(entry: object, where: str, *, nullable: bool) -> TrendPoint:
     obj = _object(entry, where)
+    if nullable and _field(obj, "top10_weight", where) is None:
+        return TrendPoint(_date(obj, "week_end", where), None, None)
     return TrendPoint(
         week_end=_date(obj, "week_end", where),
         top10_weight=_number(obj, "top10_weight", where),
@@ -287,7 +292,7 @@ def _overlap_shift(entry: object, where: str) -> OverlapShift:
     )
 
 
-def _quality(value: object, where: str) -> Quality:
+def _quality(value: object, where: str, *, version: int) -> Quality:
     obj = _object(value, where)
     funds_without_data = tuple(
         _text(item, f"{where}.funds_without_data[{index}]")
@@ -295,11 +300,23 @@ def _quality(value: object, where: str) -> Quality:
             _array(_field(obj, "funds_without_data", where), f"{where}.funds_without_data")
         )
     )
+    stale_funds: tuple[tuple[str, date], ...] = ()
+    if version >= 3:
+        listed = _array(_field(obj, "stale_funds", where), f"{where}.stale_funds")
+        stale_funds = tuple(
+            _stale_fund(item, f"{where}.stale_funds[{index}]") for index, item in enumerate(listed)
+        )
     return Quality(
         files_included=_integer(obj, "files_included", where),
         files_excluded=_integer(obj, "files_excluded", where),
         funds_without_data=funds_without_data,
+        stale_funds=stale_funds,
     )
+
+
+def _stale_fund(entry: object, where: str) -> tuple[str, date]:
+    obj = _object(entry, where)
+    return _string(obj, "ticker", where), _date(obj, "portfolio_date", where)
 
 
 def _status(obj: Mapping[str, Any], where: str) -> str:
@@ -388,6 +405,10 @@ def _date(obj: Mapping[str, Any], key: str, where: str) -> date:
         return date.fromisoformat(value)
     except ValueError:
         _fail(f"{where}.{key}", f"must be an ISO date (YYYY-MM-DD), got {value!r}")
+
+
+def _optional_date(obj: Mapping[str, Any], key: str, where: str) -> date | None:
+    return None if obj.get(key) is None else _date(obj, key, where)
 
 
 def _datetime(obj: Mapping[str, Any], key: str, where: str) -> datetime:

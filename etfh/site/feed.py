@@ -7,7 +7,8 @@ the newest week's ``known_by`` (the point-in-time cutoff), never the wall
 clock, so rebuilding the same documents produces byte-identical XML.
 
 Entry summaries carry aggregates only (fund count, additions, drops, weight
-changes), which the publication policy allows for every fund (D79).
+changes), which the publication policy allows for every fund (D79). Funds with a
+stale portfolio are left out of the counts and reported as such.
 """
 
 from __future__ import annotations
@@ -68,7 +69,8 @@ def _entry(digest: WeeklyDigest, *, base_url: str | None) -> list[str]:
 
 
 def _summary(digest: WeeklyDigest) -> str:
-    funds = digest.funds
+    funds = [fund for fund in digest.funds if not fund.stale]
+    n_stale = len(digest.funds) - len(funds)
     adds = sum(fund.adds for fund in funds)
     drops = sum(fund.drops for fund in funds)
     weight_changes = sum(fund.weight_changes for fund in funds)
@@ -80,4 +82,5 @@ def _summary(digest: WeeklyDigest) -> str:
         f"Week {format_week_range(digest.week_start, digest.week_end)}: "
         f"{len(funds)} {fund_word} tracked, {adds} {add_word}, {drops} {drop_word}, "
         f"{weight_changes} {change_word}."
+        + (f" Not counted: {n_stale} with a stale portfolio." if n_stale else "")
     )
