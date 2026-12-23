@@ -29,7 +29,7 @@ CONFIG_DIR = Path(__file__).resolve().parent.parent / "config"
 FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "issuers" / "evolve"
 CSV_BYTES = (FIXTURE_DIR / "lookalike.csv").read_bytes()
 PAGE_BYTES = (FIXTURE_DIR / "lookalike_page.html").read_bytes()
-PAGE_PATH = "/product/evlk"
+PAGE_PATH = "/product/evlk/"
 CSV_PATH = "/wp-content/uploads/holdings/EVLK.csv"
 USER_AGENT = "cad-etf-holdings-tests (https://example.com)"
 
@@ -273,7 +273,7 @@ def test_fund_file_ticker_parameter_sets_the_published_csv_stem(
         if request.url.path == "/robots.txt":
             return httpx.Response(404)
         requests.append(request)
-        if request.url.path == "/product/evlk":
+        if request.url.path == "/product/evlk/":
             return httpx.Response(200, content=PAGE_BYTES, headers={"content-type": "text/html"})
         if request.url.path == "/wp-content/uploads/holdings/EVLK.csv":
             return httpx.Response(
@@ -286,7 +286,7 @@ def test_fund_file_ticker_parameter_sets_the_published_csv_stem(
     assert len(raws) == 1
     assert raws[0].fund_ticker == "EVLK.U"
     assert [request.url.path for request in requests] == [
-        "/product/evlk",
+        "/product/evlk/",
         "/wp-content/uploads/holdings/EVLK.csv",
     ]
 

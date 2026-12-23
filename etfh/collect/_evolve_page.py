@@ -31,7 +31,9 @@ __all__ = ["SavedPage", "load_product_page", "product_page_url", "save_product_p
 
 _LOGGER = logging.getLogger(__name__)
 
-_PRODUCT_PAGE = "https://evolveetfs.com/product/{slug}"
+# The final URL: without the trailing slash the site answers 301, which would
+# cost a second request and its 10 s interval.
+_PRODUCT_PAGE = "https://evolveetfs.com/product/{slug}/"
 # A backstop for a run repeated with an old --date: never reuse a page this old.
 _REUSE_LIMIT = timedelta(hours=24)
 _HEADERS = ("content-type", "etag", "last-modified")
@@ -59,7 +61,7 @@ def product_page_url(fund: Fund) -> str:
 def _paths(store: RawStore, url: str) -> tuple[Path, Path]:
     root = store.root.expanduser().absolute()
     directory = root.parent / ".etfh" / "pages" / root.name
-    slug = url.rsplit("/", 1)[-1]
+    slug = url.rstrip("/").rsplit("/", 1)[-1]
     return directory / f"{slug}.html", directory / f"{slug}.json"
 
 
