@@ -1,14 +1,14 @@
-"""The Evolve product page, requested once a day for both Evolve daily passes.
+"""The Evolve product page, requested once a day for the Evolve passes.
 
-``etfh collect`` (for the holdings date) and ``etfh collect-aum`` (for NAV and
-net assets) read the same page from separate processes. The holdings pass saves
-the response it received beside the raw store; the metrics collector then treats
-that response as its own instead of asking again. Only the metrics collector
-writes ``evolve_metrics`` files, so its terms gate and page checks apply to a
-saved page as they do to a live one.
+``etfh collect`` (for the holdings date, then the quarterly disclosure links)
+and ``etfh collect-aum`` (for NAV and net assets) read the same page, partly
+from separate processes. The holdings pass saves the response it received
+beside the raw store; the metrics and quarterly collectors then use it instead
+of asking again. Only the metrics collector writes ``evolve_metrics`` files, so
+its terms gate and page checks apply to a saved page as they do to a live one.
 
 A saved page lives in ``<raw parent>/.etfh/pages/<raw name>/``, outside the raw
-layout (D20): it is a hand-over between two processes, not a stored version.
+layout (D20): it is a hand-over between collectors, not a stored version.
 The next fetch of the same page overwrites it.
 """
 
