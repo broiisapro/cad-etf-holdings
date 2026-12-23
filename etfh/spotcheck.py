@@ -90,7 +90,7 @@ def spotcheck(
     if n < 1:
         raise ValueError("n must be at least 1")
     sources = _load_sources(config_dir)
-    raws = _raws_by_sha(RawStore(raw_root).iter_raw())
+    raws = _raws_by_file(RawStore(raw_root).iter_raw())
     connection = connect(db_path, read_only=True)
     try:
         targets = _targets(connection, issuer)
@@ -130,7 +130,7 @@ def _targets(connection: duckdb.DuckDBPyConnection, issuer: str | None) -> list[
 
 def _report_target(
     target: _Target,
-    raws: dict[str, list[RawFile]],
+    raws: dict[tuple[str, str, str], list[RawFile]],
     sources: dict[str, Source],
     *,
     n: int,
@@ -403,19 +403,20 @@ def _note_value(notes: list[str], key: str) -> str | None:
     return None
 
 
-def _pick_raw(target: _Target, raws: dict[str, list[RawFile]]) -> RawFile | None:
-    candidates = raws.get(target.sha256, [])
+def _pick_raw(target: _Target, raws: dict[tuple[str, str, str], list[RawFile]]) -> RawFile | None:
+    candidates = raws.get((target.source_id, target.fund_ticker, target.sha256), [])
     for raw in candidates:
         if str(raw.path) == target.path:
             return raw
     return candidates[0] if candidates else None
 
 
-def _raws_by_sha(raws: list[RawFile]) -> dict[str, list[RawFile]]:
-    by_sha: dict[str, list[RawFile]] = {}
+def _raws_by_file(raws: list[RawFile]) -> dict[tuple[str, str, str], list[RawFile]]:
+    """Stored files by source, fund and SHA-256: two funds can store the same bytes."""
+    by_file: dict[tuple[str, str, str], list[RawFile]] = {}
     for raw in raws:
-        by_sha.setdefault(raw.sha256, []).append(raw)
-    return by_sha
+        by_file.setdefault((raw.source_id, raw.fund_ticker, raw.sha256), []).append(raw)
+    return by_file
 
 
 def _read_text(path: Path) -> str:
