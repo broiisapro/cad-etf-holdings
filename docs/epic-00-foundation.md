@@ -248,3 +248,7 @@ accepts any sign, `market_value` is nullable and accepts any sign, and `weight` 
 constrained to `[-1, 1]`. `DDL_HOLDINGS` drops `NOT NULL` from `shares` to match, and
 `sector`/`country` stay non-null strings (parsers write `Unknown` when the source omits
 them). The schema is frozen again after that change; later waves must not alter it.
+
+Phase 4 made one approved exception (D107): leveraged funds hold positions above 100 % of
+net asset value, so the `weight` bound is now `[-3, 3]` (`etfh.schema.WEIGHT_BOUND`), and
+`HoldingsChange.weight_before` and `weight_after` use the same bound.

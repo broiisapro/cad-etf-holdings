@@ -13,13 +13,14 @@ Releases `v1.0.0` to `v1.2.0` are tagged; Phase 4 ([depth and coverage](docs/epi
 - **Collects what issuers publish.** Daily holdings files and quarterly disclosure PDFs, stored unmodified with URL, fetch time and SHA-256, so every number traces back to its file.
 - **Normalizes it into one table.** Weights as fractions, exchanges as ISO 10383 MICs, and a security master that uses a provided ISIN/CUSIP first, then an exchange-qualified ticker, then a human-reviewed name. Never a silent merge.
 - **Keeps it point-in-time.** Each distinct file content is a version with a `known_at` timestamp; analytics for a date use only files known by then.
+- **Never passes off an old portfolio as current.** A portfolio too old for its date is [stale](#stale-portfolios-and-leveraged-weights): flagged where you name the fund, left out of cross-fund totals.
 - **Analyzes.** Changes, overlap, concentration, ownership of a security across funds, trends over time and creation/redemption flow estimates with sanity checks, in a CLI and a Streamlit dashboard.
 - **Publishes aggregates.** A weekly digest (static site and Atom feed) and a checksummed derived-aggregates dataset.
 - **Studies large additions.** An exploratory event study with a placebo baseline and addition-size buckets.
 
 ## Coverage
 
-298 real funds and 7 synthetic fixtures.
+298 real funds and 7 synthetic fixtures (`config/funds.csv`, counted 2026-12-23).
 
 | Issuer | Funds | Daily holdings | Quarterly disclosures | Fund metrics |
 |---|---:|---|---|---|
@@ -29,7 +30,7 @@ Releases `v1.0.0` to `v1.2.0` are tagged; Phase 4 ([depth and coverage](docs/epi
 | Vanguard | 42 | no | yes | no |
 | Global X | 181 | no | yes | no |
 
-> **Known limitation:** Purpose Investments has blocked automated requests since 2026-10-29, so its 12 daily funds end at 2026-10-28. The block is not worked around. The source-health report marks `purpose_daily` stale and the scheduled run files an alert for it (see [Scheduled collection](#scheduled-collection)). Older Purpose portfolios still appear in cross-fund results, so check the portfolio dates.
+> **Known limitation:** Purpose Investments has blocked automated requests since 2026-10-29, so its 12 daily funds end at 2026-10-28. The block is not worked around. The source-health report marks `purpose_daily` stale and the scheduled run files an alert for it (see [Scheduled collection](#scheduled-collection)). Those portfolios are now stale: named-fund results flag them and cross-fund totals leave them out.
 
 ## Quick start (synthetic data)
 
@@ -55,7 +56,7 @@ uv run etfh verify-raw --raw tests/fixtures/raw_synthetic           # 15 files, 
 uv run etfh sync-raw --from tests/fixtures/raw_synthetic --to /tmp/etfh-raw-copy
 ```
 
-`etfh build` is a full rebuild: the same raw store produces byte-identical Parquet. `owners` and `trends` leave quarterly top-holdings lists out of complete totals and turnover, and flag them where shown. `export` and `dataset build` write aggregates only, never holdings rows, names or individual weights; the dataset adds CSV and Parquet tables, a data dictionary, a manifest and `SHA256SUMS`.
+`etfh build` is a full rebuild: the same raw store produces byte-identical Parquet. `owners` and `trends` leave quarterly top-holdings lists out of complete totals and turnover, and flag them where shown. `overlap` prints both portfolio dates and warns about a stale side. `export` and `dataset build` write aggregates only, never holdings rows, names or individual weights; the dataset adds CSV and Parquet tables, a data dictionary, a manifest and `SHA256SUMS`.
 
 The dashboard has six tabs: Fund, This week, Overlap, Heatmap, Owners and Trends.
 
@@ -63,6 +64,14 @@ The dashboard has six tabs: Fund, This week, Overlap, Heatmap, Owners and Trends
 ETFH_DB=/tmp/etfh/etfh.duckdb uv run streamlit run etfh/dashboard/app.py
 uv run streamlit run streamlit_app.py                               # demo mode, synthetic store at startup
 ```
+
+## Stale portfolios and leveraged weights
+
+A daily portfolio is stale once it is more than 5 business days old on the date you ask about. A quarterly list is stale once the list two quarter-ends later should be published and collected, so a 31 March list goes stale on 6 December. The rule uses only the two dates, so past results do not change.
+
+`overlap`, the heatmap and fund views still show a stale portfolio, with its date and a warning. `owners`, ownership history and the digest's ownership and overlap shifts leave it out. `trends` rows stay but carry no figures. The dataset and CSV exports have a `stale` column (the dataset's `flows` table has none).
+
+Weights are fractions of net asset value, so a leveraged fund can hold a position, or a total, above 1 (100 %). The schema accepts -3 to 3. A partial list may sum to 1.10; a quarterly list that prints a total must also match it.
 
 ## Weekly digest
 
@@ -73,7 +82,7 @@ uv run etfh weekly --db /tmp/etfh/etfh.duckdb --out /tmp/etfh-site --week-end 20
 uv run etfh weekly --demo --out /tmp/etfh-demo-site      # synthetic store, no database needed
 ```
 
-`--public` (the default) shows security names and weights only for synthetic funds or sources whose terms allow redistribution (none of the real ones); `--internal` includes them for every fund and must not be published. Without `--week-end`, the week follows the newest daily portfolio date in the database.
+`--public` (the default) shows security names and weights only for synthetic funds or sources whose terms allow redistribution (none of the real ones); `--internal` includes them for every fund and must not be published. Without `--week-end`, the week follows the newest daily portfolio date in the database. A fund that is stale at the week end keeps its row, marked and dated, without turnover.
 
 ![Dashboard "This week" view: synthetic weekly fund changes and security changes](docs/img/week.png)
 
@@ -105,7 +114,7 @@ uv run etfh verify-raw --raw ./raw
 uv run etfh sources --health --raw ./raw           # how current each daily source is
 uv run etfh build --raw ./raw --out ./build        # add --openfigi for composite FIGI ids
 uv run etfh qa --db ./build/etfh.duckdb
-uv run etfh flows --fund ZSP --from 2026-10-01 --to 2026-10-23 --check --db ./build/etfh.duckdb
+uv run etfh flows --fund ZSP --from 2026-10-01 --to 2026-12-23 --check --db ./build/etfh.duckdb
 uv run etfh backfill-qpd --issuer globalx_ca --quarters 8 --raw ./raw
 uv run python scripts/discover_universe.py --out /tmp/universe.csv          # ETFs not yet tracked
 uv run python scripts/discover_universe.py --qpd --out /tmp/universe-qpd.csv
@@ -115,9 +124,12 @@ uv run python scripts/discover_universe.py --qpd --out /tmp/universe-qpd.csv
 - Flows are `Δshares × NAV` estimates that ignore distributions and in-kind effects. `--check` adds warnings for inconsistent or stale metrics.
 - Discovery only proposes: it never edits `config/funds.csv`.
 
-Name-only holdings and bonds stay unmatched until a person approves a proposal:
+Name-only holdings and bonds stay unmatched until a person approves a proposal. A bare issuer name in a bond or preferred-share fund never takes the issuer's common-stock match; where a balanced fund's quarterly list is unclear, the proposal is for that fund alone (`--name "<fund>|<printed name>"`).
+
+The committed approvals hold composite FIGI ids, so review a build made with `--openfigi` (network needed for ids not yet cached; slow without `OPENFIGI_API_KEY`). On a default build `--confidence exact` stops with `already reviewed as a different security id` and writes nothing.
 
 ```bash
+uv run etfh build --raw ./raw --out ./build --openfigi
 uv run etfh review list --db ./build/etfh.duckdb --confidence exact
 uv run etfh review approve --db ./build/etfh.duckdb --confidence exact \
   --reviewer "your name" --dry-run                 # drop --dry-run, then rebuild
@@ -127,7 +139,7 @@ uv run etfh review approve --db ./build/etfh.duckdb --confidence exact \
 
 `.github/workflows/collect.yml` runs on weekdays. It collects daily files into a private data repository and pushes them, spends the remaining time on due quarterly disclosures, pushes again, then builds, runs QA and uploads derived aggregates. A quarterly source is due when the newest published quarter is missing and it has not answered a check in seven days, so a large universe fills in over many runs.
 
-- **Alerts.** A failed or timed-out collection, or a failed Pages build, opens or updates one `ops-alert` issue, closed on recovery. A daily source more than five business days old gets its own `source-<id>` alert while the run stays green. A source that refuses three funds in a row is not asked again in that run. The `ops-alert` label must exist in the repository. The run also fails, before collecting, when the newest stored date is more than four days old; after a gap that long it does not recover by itself.
+- **Alerts.** A failed or timed-out collection, or a failed Pages build, opens or updates one `ops-alert` issue, closed on recovery. A daily source more than five business days old gets its own `source-<id>` alert while the run stays green. A source delivering for under 80 % of its funds is `partial` and gets the same alert. A source that refuses three funds in a row is not asked again in that run. A missing `ops-alert` label is created. After collecting, the run turns red when the newest data date is more than four business days old; an old store never stops the collection itself.
 - **Local collection.** `ops/install_launchd.sh` installs a macOS job that runs `ops/run_collect.sh` at most once a day.
 - **Consumer mode.** `ops/install_launchd.sh --mode sync DATA_CHECKOUT` replaces that job with one that pulls the data repository, verifies and copies new files into `./raw`, rebuilds and runs QA, without contacting any issuer. Reload the LaunchAgent with the printed `launchctl` commands.
 
@@ -136,7 +148,7 @@ uv run etfh review approve --db ./build/etfh.duckdb --confidence exact \
 ## Responsible collection
 
 - **Terms gate.** A source not marked `allowed` or `allowed_with_conditions` in `config/sources.yaml` is refused in code, at collector selection and on every request.
-- **Polite, identifiable client.** At most one request per second per host, slower where robots.txt or recorded conditions say so (redirect hops are not yet spaced). robots.txt is honoured, retries back off, the User-Agent is never spoofed, and there are no logins or headless browsers. A source that blocks the client is left alone.
+- **Polite, identifiable client.** At most one request per second per host, slower where robots.txt or recorded conditions say so. Every redirect hop is checked and spaced like any other request. robots.txt is honoured, retries back off, the User-Agent is never spoofed, and there are no logins or headless browsers. A source that blocks the client is left alone.
 - **Nothing raw is redistributed.** Raw files and real holdings stay out of the public repository, its logs and artifacts. Public outputs show security-level lines only for synthetic funds or sources whose terms allow it.
 
 ## Architecture and data quality
@@ -145,8 +157,9 @@ Collectors write a hashed raw store; parsers, validation and the security master
 
 ## Limitations
 
-- **Quarterly disclosures are top holdings only**, flagged `partial`. Coverage of the newly added quarterly funds is still filling in, and some leveraged Global X files are excluded because a position exceeds 100 % of net assets.
-- **Old portfolios are carried forward.** `overlap`, `owners`, `trends` and the digest do not flag a source that has stopped delivering.
+- **Unit classes that share one PDF are wrong in built tables.** When two funds store identical bytes (for example `BCCC` and `BCCC.U`), all rows go to the first: it is counted twice or more and the others have no holdings. `etfh qa` does not report it. On 2026-12-23 this emptied 2 classes in the live store and 31 in a larger test build.
+- **Quarterly disclosures are top holdings only**, flagged `partial`. Coverage of the newly added quarterly funds is still filling in, and many Global X lists hold mainly another ETF with no printed identifier, so it stays unmatched.
+- **A stale daily portfolio still beats a newer quarterly list** for the same fund.
 - **Matching is conservative.** Evolve's daily files are almost entirely unmatched without `--openfigi`.
 - **Flows are estimates**, and exist only where an issuer publishes static metrics.
 - **The real event study has not been run**: without the cached OpenFIGI mappings, current events have no price symbol.

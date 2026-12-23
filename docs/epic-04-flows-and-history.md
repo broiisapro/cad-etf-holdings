@@ -401,7 +401,8 @@ output still shows the method. The synthetic end-to-end test
   2025 Q3 parsed to 1.1485 and 1.0094 of the stated 1.0 total respectively, so
   they were excluded and reported by `etfh qa` rather than included with wrong
   weights. The disclosure parser (owned by the QPD workstream) needs the older
-  table layout; the raw files stay in the store for a later retry.
+  table layout; the raw files stay in the store for a later retry. As of
+  2026-12-23 `HMMJ` passes; `CASH` stays excluded as an issuer error (D80b).
 - **No metrics for Vanguard or Global X.** Their product pages have no static
   source and were marked unsupported under D65 rather than worked around with a
   browser.

@@ -81,8 +81,9 @@ deployed, made public or tagged until Epic 2 closed and the human approved
   `config/security_overrides.csv` (reviewer and date on every row). The build
   applies them like any reviewed override; nothing was approved or edited by an
   agent.
-- **QA follow-ups (E).** Parser notes (`partial_list`, `weight_capped_percent`,
-  `commodity_quantity`, `exchange_codes`) are persisted as `info` rows in
+- **QA follow-ups (E).** Parser notes (`partial_list`, `commodity_quantity`,
+  `physical_crypto`, `exchange_codes`; Phase 4 added the crypto note and dropped
+  the capped-weight one) are persisted as `info` rows in
   `qa_events`, so the QA report explains excluded or partial files without
   guessing. `etfh.qa.unmatched_shares(con, asof=None)` can select the exact
   version analytics would use for a date, and the dashboard's data-quality panel

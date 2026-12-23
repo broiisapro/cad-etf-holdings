@@ -1,7 +1,7 @@
 # Epic 08 — Phase 4: depth and coverage
 
 **Status: merged on `main`; not yet tagged. Counts and dates below are as of
-2026-12-22.**
+2026-12-23 unless another date is given.**
 
 ## Goal
 
@@ -19,7 +19,14 @@ run unattended:
 - **Research.** Quarterly events, robustness checks and a plan for a live price
   run within the free budget.
 
-Publication of real data stays off (D79).
+Publication of real data stays off (D79). On 2026-12-23 the offline suite had
+2,243 tests passing, with 14 network tests deselected.
+
+An audit on 2026-12-23 (D106) held the release for four fixes, now merged: the
+freshness check no longer blocks collection, stale portfolios no longer count as
+current, common-stock name matches stay off bond rows, and redirects keep the
+request interval. A fifth change accepts leveraged weights and physical crypto
+(D107).
 
 ## How it works
 
@@ -37,7 +44,8 @@ The larger universe then pushed the run past its 45-minute limit. The order in
 1. daily holdings, then fund metrics, `verify-raw`, push;
 2. due quarterly disclosures within a time budget (`ops/collect_budget.sh`),
    `verify-raw`, push;
-3. source-health report, build, QA, derived exports.
+3. source-health report, build, QA, derived exports;
+4. freshness check (a separate workflow step, run even when collection failed).
 
 A quarterly source is **due** when the raw store has no disclosure for the
 newest quarter-end at least 60 days old and the issuer has not answered a check
@@ -49,24 +57,32 @@ are committed to the data repository with the files.
 `etfh collect` and `collect-aum` both read Evolve's product pages. The holdings
 pass now saves each response under `.etfh/pages/`, and the metrics pass stores
 that response instead of requesting the page again (141 to 94 requests for the
-47 funds over both passes).
+47 funds over both passes). The Evolve quarterly pass reads the saved page too.
+
+`PoliteClient` follows redirects itself, so every hop passes the terms gate and
+its host's robots.txt and waits that host's interval. The raw store stamps a
+file at the next free second when another file of that fund and date already
+has its fetch second.
 
 ### Alerting and source health
 
 - `ops/alert_issue.sh` keeps one `ops-alert` issue per key: `collect` on a
   failed or cancelled collection, `pages` on a failed or cancelled site build.
-  A green run closes it.
-- `ops/check_staleness.sh` fails a weekday collection when the newest date in
-  the data repository is more than 4 calendar days old. It runs before the
-  collection step (see the limitation below).
+  A green run closes it. A missing label is created; if that fails, the issue is
+  opened without it.
+- `ops/check_staleness.sh` runs after the collection and fails the run when the
+  newest data date is more than 4 business days old. Only dates an issuer
+  stated count. The limit covers one day of publication lag, two consecutive
+  weekday closures and one late file, without a holiday calendar.
 - Within a run, a source whose first 3 funds end in 403 or a given-up 429, with
   none answering, is skipped (`skipped: source … refused 3 funds in a row`).
   Every run ends with a `summary:` line per source.
 - `etfh sources --health` reads only the raw store and marks a daily source
-  stale when its newest data is more than 5 business days old. The workflow puts
-  the table in the job summary and opens a `source-<id>` alert per stale source,
-  with at most one comment a week. A stale source leaves the run green, so a
-  known outage cannot hide a new failure.
+  stale when its newest data is more than 5 business days old, and `partial`
+  when fewer than 80 % of the funds that ever had a file are current. The
+  workflow puts the table in the job summary and opens a `source-<id>` alert per
+  stale or partial source, with at most one comment a week. Neither turns the
+  run red, so a known outage cannot hide a new failure.
 
 The case this exists for: **Purpose Investments has blocked automated requests
 since 2026-10-29, so its 12 daily funds end at 2026-10-28** (D104). Its errors
@@ -99,6 +115,11 @@ The wider universe exposed layouts the parsers misread:
   of the name and the rows are classed correctly.
 - Quarterly bullion rows are classed `commodity` and counted as physical
   commodity lines (D82).
+- Directly held crypto ("Physical Bitcoin", ether, solana, XRP) is classed
+  `crypto`, counted on its own QA line and left out of the unmatched share.
+- A leveraged fund's printed weight is kept: the schema bound is -3 to 3, and a
+  quarterly partial list may sum to 1.10 like a daily one (D107). The sum and
+  stated-total checks still decide whether a file is right.
 
 ### Security master and prices
 
@@ -109,6 +130,10 @@ The wider universe exposed layouts the parsers misread:
 - Bond names are parsed into issuer, coupon and maturity. A unique match against
   an identifier-backed row is written as an `exact` name proposal. Nothing
   applies until a person approves it with `etfh review approve`.
+- A reviewed common-stock name no longer matches a bare issuer name in a bond or
+  preferred-share fund. The row or the fund's class has to support the reading
+  (`etfh/secmaster/evidence.py`); unclear rows of balanced funds are proposed
+  for one fund at a time.
 
 ### Analytics, dashboard and publication
 
@@ -126,6 +151,11 @@ The wider universe exposed layouts the parsers misread:
 - `etfh dataset build` writes aggregate tables as CSV and Parquet with a data
   dictionary, manifest and `SHA256SUMS`. `dataset.yml` builds the synthetic one
   weekly; a real release needs `ETFH_DATASET_RELEASE=true`.
+- One rule, `analytics.is_stale`, marks a portfolio too old for the query date:
+  more than 5 business days for daily data, and for quarterly lists once the
+  list two quarter-ends later should be in. Named-fund results flag it,
+  cross-fund totals leave it out, and trend rows go null. The digest becomes
+  `schema_version: 3` and the dataset schema 2, both adding `stale`.
 
 ### Event study
 
@@ -147,8 +177,10 @@ The wider universe exposed layouts the parsers misread:
 - **The quarterly budget is the time left**, not a constant, because the daily
   pass grows with the universe.
 - **A refusal is final for the run and never worked around** (D3, D46, D104).
-- **Capped weights stay excluded.** The schema stores at most 100 %; admitting a
-  capped file would defeat the stated-total check.
+- **Keep the printed weight.** A position above 100 % is stored as printed
+  (D107); capping it failed the stated-total check.
+- **Staleness depends on two dates only**, the portfolio's and the query's, so a
+  past result never changes (D7).
 - **Partial lists never mix with complete ones** in totals, turnover or event
   statistics (D52).
 - **Real publication ships switched off** (D79), for the dataset as for Pages.
@@ -160,15 +192,18 @@ The wider universe exposed layouts the parsers misread:
   --to D2 --db P [--json]`; `etfh flows … --check`; `etfh sources --health --raw
   DIR [--date D] [--format text|markdown]`; `etfh collect --kind
   daily|quarterly|all --max-minutes N`; `etfh dataset build --db P --out DIR
-  --asof D`; `etfh event-study … [--plan] [--include-quarterly]`.
+  --asof D`; `etfh event-study … [--plan] [--include-quarterly]`. `overlap`,
+  `owners`, `trends` and `weekly` name stale funds.
 - **Modules:** `etfh.ownership`, `etfh.trends`, `etfh.flowcheck`,
   `etfh.dataset`, `etfh.quarterly`, `etfh.source_health`,
   `etfh.collect.universe`, `etfh.secmaster.bondkey`, `etfh.prices.plan`,
-  `etfh.digest.ownership`, `etfh.digest.trend`.
+  `etfh.digest.ownership`, `etfh.digest.trend`, `etfh.secmaster.evidence`.
 - **Contracts:** `FigiLookup.listings_for(id_type, value)` (cache only);
   `large_additions` output gains `window_note`; `run_event_study` takes
   `placebo`, requires `weight_after` and `source_kind`, and reports under
-  `summary["by_source_kind"]`; digest v1 documents still validate and render.
+  `summary["by_source_kind"]`; digest v1 and v2 documents still validate and
+  render; `analytics.is_stale` and `oldest_current_date`; `owners(…,
+  include_stale=False)`; `etfh.schema.WEIGHT_BOUND`.
 - **Scripts:** `scripts/discover_universe.py`, `ops/alert_issue.sh`,
   `ops/check_staleness.sh`, `ops/collect_budget.sh`,
   `ops/sync_from_data_repo.sh`, `ops/collect_guard.sh --mode sync`,
@@ -186,47 +221,65 @@ The wider universe exposed layouts the parsers misread:
   The parsers are tested on fictional fixtures only, not against live pages.
 - **The full Global X backfill was not run.** At the recorded 30-second interval
   it takes many hours; an eight-fund subset was backfilled instead.
-- **Run time misses the target.** The proving run (dispatched, green) took 34
-  minutes against about 30 aimed for and a 45-minute limit. Evolve page reuse
-  merged afterwards and has not been timed on Actions.
+- **Run time misses the target.** Dispatched green runs took 34 minutes on
+  2026-12-22 and 32 on 2026-12-23, against about 30 aimed for and a 45-minute
+  limit.
 - **Three tasks were added during the phase:** collection run time, the
-  source-health report and Evolve page reuse.
+  source-health report and Evolve page reuse. The audit's fix round came after
+  those (see Goal).
 - **`owners` and the digest count differently.** The digest includes partial
   daily files, `owners` excludes them unless `--include-partial` is given.
 
 ## Known limitations
 
+Data correctness:
+
+- **Unit classes that share one PDF are wrong in built tables.** `etfh build`
+  parses identical bytes once, so every class's rows land on the first ticker.
+  That fund is counted once per class (BCCC sums to 200 %), the others have no
+  holdings, and `etfh qa` still exits 0. On 2026-12-23 it emptied 2 classes in a
+  copy of the live store and 31 in the same copy plus the Phase 4 test
+  collection. The fix is to key the parse cache by fund as well as SHA-256.
+- **A stale daily portfolio still beats a newer quarterly list** (D42), so a
+  Purpose fund shows its flagged 2026-10-28 file.
+
 Operations:
 
-- **The staleness check can lock collection out.** A failed check skips the
-  collection step, so after any gap of more than 4 calendar days every later run
-  fails without collecting, until the data repository is updated by other means
-  or the workflow is fixed.
 - **Purpose data ends at 2026-10-28**, as above. Only the issuer can restore it.
-- **Alerts need the `ops-alert` label**, which did not exist on 2026-12-22.
-  Without it, opening an alert fails.
-- **No scheduled run has completed with the final code.** The last scheduled run
-  was cancelled at 45 minutes, before the fix. The Mac keeps collecting until two
-  scheduled runs are green, then can switch to consumer mode.
+- **No scheduled run has been green on the final code.** The last scheduled run
+  (2026-12-23 UTC) collected and pushed but was red because the `ops-alert` label
+  did not exist then. A dispatched run that day was green, before the later
+  redirect, matching, staleness and weight changes. The Mac keeps collecting
+  until two scheduled runs are green, then can switch to consumer mode.
+- A red freshness step, the label fallback and a `partial` alert are covered by
+  tests only.
+- The freshness check reads the whole store, so one healthy source keeps it
+  green; the per-source report covers the rest.
 - A failure confined to the Pages `deploy` job is not alerted.
-- Redirect hops skip the per-host interval and the target's robots check, so an
-  Evolve product page costs two requests close together.
-- Two files of one fund and date stored in the same second would collide.
+- The request interval is kept per process, so two commands run back to back can
+  reach a host sooner than the recorded interval.
 
-Data:
+Data coverage:
 
-- **Old portfolios are carried forward without a flag** in overlap,
-  concentration, ownership, trends, the digest and the dataset.
 - **No BMO quarterly disclosure has been retrieved**: the listing is unreachable
   from the development machine.
-- **Quarterly coverage is still filling in.** After the proving run 264
-  quarterly funds awaited a check; Global X allows only a few per run.
-- **34 files stayed excluded** in a test build of the expanded store: 27 Global X
-  files with a position above 100 % of net assets, 3 top-holdings lists summing
-  slightly above 100 %, and 4 issuer data errors. The first two groups need a
-  decision on the schema bound and the validation rule.
-- Some bond rows in quarterly lists that print only an issuer name pick up an
-  equity name override. Physical crypto holdings are typed as equity.
+- **Quarterly coverage is still filling in.** After the 2026-12-22 proving run
+  264 quarterly funds awaited a check; Global X allows only a few per run.
+- **Few files are excluded.** Test builds on 2026-12-23:
+
+  | Raw store | File versions | Included | Excluded |
+  |---|---:|---:|---:|
+  | copy of the live store | 3,786 | 3,784 | 2 |
+  | plus the Phase 4 test collection | 4,097 | 4,093 | 4 |
+
+  The live copy excludes one BMO factsheet without a date and one Evolve metrics
+  file without a NAV. The larger build adds a second such Evolve file and one
+  Global X file whose weights sum to 115 % of a stated 100 %. Three partial
+  lists there print no total, so nothing cross-checks their sums below 1.10.
+- **Global X quarterly lists are mostly unmatched** (median file 100 % in both
+  builds): many hold mainly another ETF, with no identifier printed.
+- Balanced funds' quarterly bare names wait for review, although some are
+  probably stock: the matcher cannot see the document's asset mix.
 - Evolve daily rows are almost entirely unmatched without `--openfigi`.
 
 Research and publication:
@@ -234,6 +287,8 @@ Research and publication:
 - **No live Tiingo request has been made.** On the 2026-12-21 build, `--plan`
   without an OpenFIGI cache resolves none of 70 daily events; a trial cache
   resolved 9.
+- The staleness rule models no market holidays, and assumes calendar quarter-ends
+  for quarterly lists.
 - On real data the public digest's ownership list is counts only, so its rows
   say little.
 - Real-data Pages and dataset releases are off.
