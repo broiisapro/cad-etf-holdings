@@ -33,6 +33,7 @@ from collections.abc import Iterable, Sequence
 
 import polars as pl
 
+from etfh.secmaster.evidence import FundFacts, name_evidence_column
 from etfh.secmaster.identifiers import (
     composite_code,
     cusip_is_valid,
@@ -89,7 +90,9 @@ class SecurityMaster:
        name-only rows (D54), so they apply only when the row has no identifier
        evidence at all: no valid ISIN, no valid CUSIP, no exchange-qualified
        ticker and no Bloomberg composite code. A reviewed name never rewrites
-       an identified row;
+       an identified row. The row must also support the reading: a bare issuer
+       name in a bond or preferred-share fund is not the issuer's common stock
+       (:mod:`etfh.secmaster.evidence`);
     8. otherwise null; the row appears in the unmatched report.
 
     A fund-specific ``name`` override still wins over every identifier: it is
@@ -99,6 +102,9 @@ class SecurityMaster:
     Invalid provided identifiers are ignored and counted in
     :attr:`invalid_identifier_count` for the most recent :meth:`assign` call,
     never used.
+
+    ``facts`` gives the configured fund classes and quarterly sources used by
+    step 7. Without it only the row's own name, class and heading are judged.
 
     When a :class:`~etfh.secmaster.openfigi.FigiLookup` is passed (D47, D55),
     :meth:`prefetch` can batch all lookups of a build, and :meth:`assign`
@@ -115,9 +121,11 @@ class SecurityMaster:
         self,
         overrides: Sequence[Override] = (),
         figi: FigiLookup | None = None,
+        facts: FundFacts | None = None,
     ) -> None:
         self.overrides = list(overrides)
         self.figi = figi
+        self.facts = facts
         self.invalid_identifier_count = 0
         self.figi_assigned_count = 0
         self.figi_ambiguous_count = 0
@@ -198,6 +206,7 @@ class SecurityMaster:
             frame["asset_class"].to_list(),
             frame["country"].to_list(),
             frame["currency"].to_list(),
+            name_evidence_column(frame, self.facts).to_list(),
             strict=True,
         )
         for (
@@ -210,6 +219,7 @@ class SecurityMaster:
             asset_class,
             country,
             currency,
+            evidence,
         ) in rows:
             security_id, row_invalid = self._resolve(
                 fund_ticker=fund_ticker,
@@ -221,6 +231,7 @@ class SecurityMaster:
                 asset_class=asset_class,
                 country=country,
                 currency=currency,
+                takes_global_name=evidence == "supported",
             )
             if security_id is not None and security_id.startswith("DERIV:"):
                 seen = derivative_counts.get(security_id, 0) + 1
@@ -303,6 +314,7 @@ class SecurityMaster:
         asset_class: str | None,
         country: str | None,
         currency: str | None,
+        takes_global_name: bool,
     ) -> tuple[str | None, int]:
         provided_isin = _clean(isin)
         provided_cusip = _clean(cusip)
@@ -343,6 +355,8 @@ class SecurityMaster:
         if composite is not None:
             # A Bloomberg composite code is ticker evidence: FIGI mode may key
             # it, but a reviewed name must not rewrite it (D8, D54).
+            return None, invalid
+        if not takes_global_name:
             return None, invalid
         global_name = self._by_global_name.get(
             normalize_name(security_name, kind=infer_kind(security_name))

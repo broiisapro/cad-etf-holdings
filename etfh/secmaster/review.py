@@ -2,9 +2,10 @@
 
 The build only ever *proposes* matches; this module is how a human turns a
 proposal into a real decision. :func:`approve` selects proposals (a whole
-confidence class, named normalized names, or both) and returns global
-``name`` overrides; :func:`append_overrides` writes them to
-``config/security_overrides.csv`` without touching a single existing row.
+confidence class, named normalized names, or both) and returns ``name``
+overrides, global or limited to one fund as proposed; :func:`append_overrides`
+writes them to ``config/security_overrides.csv`` without touching a single
+existing row.
 
 Neither function runs during a build, and neither merges anything by itself:
 the overrides file stays the only source of reviewed name matches.
@@ -53,8 +54,10 @@ def approve(
     an approval without a name attached is not a review.
 
     The returned overrides use ``match_type="name"`` and
-    ``match_value="*|<normalized name>"``, sorted by that value so repeated
-    runs are deterministic. Nothing is written here; use
+    ``match_value="*|<normalized name>"``. A proposal limited to one fund
+    already reads ``<fund_ticker>|<printed name>`` and is kept as is, so the
+    approval applies to that fund only. Overrides are sorted by that value so
+    repeated runs are deterministic. Nothing is written here; use
     :func:`append_overrides` for that.
     """
     reviewer_name = reviewer.strip()
@@ -100,7 +103,7 @@ def approve(
         overrides.append(
             Override(
                 match_type="name",
-                match_value=f"*|{normalized}",
+                match_value=normalized if "|" in normalized else f"*|{normalized}",
                 security_id=next(iter(ids[normalized])),
                 reviewer=reviewer_name,
                 reviewed_on=reviewed_on,

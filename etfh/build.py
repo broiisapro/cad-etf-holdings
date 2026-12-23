@@ -109,6 +109,7 @@ from etfh.schema import (
     DDL_QA_EVENTS,
 )
 from etfh.secmaster.bondkey import bond_key_proposals
+from etfh.secmaster.evidence import FundFacts, fund_name_proposals, name_evidence_column
 from etfh.secmaster.names import name_proposals, reference_names
 from etfh.secmaster.reports import fuzzy_proposals, unmatched_report
 from etfh.storage import RawStore
@@ -383,8 +384,16 @@ def build(
     sources = _load_sources(config_dir / "sources.yaml")
     funds = load_funds(config_dir / "funds.csv", sources)
     funds_by_ticker = {fund.ticker: fund for fund in funds}
+    facts = FundFacts(
+        asset_classes={fund.ticker: fund.asset_class for fund in funds},
+        quarterly_sources=frozenset(
+            source_id
+            for source_id, source in sources.items()
+            if source.kind == SourceKind.quarterly_disclosure
+        ),
+    )
     if security_master is None:
-        security_master = _default_security_master(config_dir, figi=figi)
+        security_master = _default_security_master(config_dir, figi=figi, facts=facts)
     validation_config = ValidationConfig.load(config_dir / "validation.yaml")
     if validator is None:
         validator = validate_file
@@ -692,7 +701,7 @@ def build(
         "fund_metrics": fund_metrics,
     }
     db_path = _write_database(out_dir, frames)
-    unmatched, n_name_proposals = _write_reports(out_dir, holdings)
+    unmatched, n_name_proposals = _write_reports(out_dir, holdings, facts)
     return BuildResult(
         out_dir=out_dir,
         db_path=db_path,
@@ -1136,7 +1145,9 @@ def _write_database(out_dir: Path, frames: Mapping[str, pl.DataFrame]) -> Path:
     return db_path
 
 
-def _write_reports(out_dir: Path, holdings: pl.DataFrame) -> tuple[pl.DataFrame, int]:
+def _write_reports(
+    out_dir: Path, holdings: pl.DataFrame, facts: FundFacts
+) -> tuple[pl.DataFrame, int]:
     reports_dir = out_dir / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True)
     unmatched = unmatched_report(holdings)
@@ -1144,11 +1155,11 @@ def _write_reports(out_dir: Path, holdings: pl.DataFrame) -> tuple[pl.DataFrame,
     known = holdings.select("security_id", "security_name")
     proposals = fuzzy_proposals(unmatched, known)
     proposals.write_csv(reports_dir / "fuzzy_proposals.csv")
-    n_name_proposals = _write_name_proposals(reports_dir, holdings)
+    n_name_proposals = _write_name_proposals(reports_dir, holdings, facts)
     return unmatched, n_name_proposals
 
 
-def _write_name_proposals(reports_dir: Path, holdings: pl.DataFrame) -> int:
+def _write_name_proposals(reports_dir: Path, holdings: pl.DataFrame, facts: FundFacts) -> int:
     """Write ``reports/name_proposals.csv`` for the unmatched names (D54).
 
     Candidates come from the identifier-backed rows in this build (never from
@@ -1156,28 +1167,30 @@ def _write_name_proposals(reports_dir: Path, holdings: pl.DataFrame) -> int:
     what the raw store actually evidences. The file is always written, with
     its contract header even when there is nothing to propose; nothing here
     changes an id or the overrides file.
+
+    A name is proposed globally only from rows that could take the approval.
+    Rows whose reading is unclear are proposed for their own fund, and a bare
+    issuer name known to be a bond or preferred share is not proposed as stock.
     """
     unmatched = holdings.filter(
         pl.col("security_id").is_null()
         & ~pl.col("asset_class").str.to_lowercase().is_in(["cash", "fx", "derivative"])
     )
     reference = reference_names([holdings])
+    evidence = name_evidence_column(unmatched, facts)
     unmatched_view = unmatched.select("fund_ticker", "security_name", "country", "weight")
     proposals = _merge_name_proposals(
-        name_proposals(unmatched_view, reference),
+        name_proposals(unmatched_view.filter(evidence == "supported"), reference),
+        fund_name_proposals(unmatched_view.filter(evidence == "unclear"), reference),
         bond_key_proposals(unmatched_view, reference),
     )
     proposals.write_csv(reports_dir / "name_proposals.csv")
     return proposals.height
 
 
-def _merge_name_proposals(name_rows: pl.DataFrame, bond_rows: pl.DataFrame) -> pl.DataFrame:
-    """Combine name and bond-key proposals, preferring exact evidence per pair."""
-    if bond_rows.height == 0:
-        return name_rows
-    if name_rows.height == 0:
-        return bond_rows
-    combined = pl.concat([name_rows, bond_rows], how="vertical").sort(
+def _merge_name_proposals(*frames: pl.DataFrame) -> pl.DataFrame:
+    """Combine proposal frames, preferring exact evidence per name and candidate."""
+    combined = pl.concat(frames, how="vertical").sort(
         [
             "normalized_name",
             "candidate_security_id",
@@ -1209,10 +1222,12 @@ def _load_sources(path: Path) -> dict[str, Source]:
     return _cached_sources(str(path), stat.st_mtime_ns, stat.st_size)
 
 
-def _default_security_master(config_dir: Path, *, figi: FigiLookup | None = None) -> SecurityMaster:
+def _default_security_master(
+    config_dir: Path, *, figi: FigiLookup | None = None, facts: FundFacts | None = None
+) -> SecurityMaster:
     from etfh.secmaster.overrides import load_overrides
     from etfh.secmaster.resolve import SecurityMaster
 
     overrides_path = config_dir / "security_overrides.csv"
     overrides = load_overrides(overrides_path) if overrides_path.exists() else []
-    return SecurityMaster(overrides=overrides, figi=figi)
+    return SecurityMaster(overrides=overrides, figi=figi, facts=facts)
