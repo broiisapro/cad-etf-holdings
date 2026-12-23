@@ -312,8 +312,47 @@ def test_data_dated_after_the_day_is_ignored_and_no_data_is_stale(tmp_path: Path
 
     assert health_lines(rows) == [
         "health: source=purpose_daily newest=none age_business_days=none "
-        "funds_current=0/5 status=stale"
+        "funds_current=0/5 funds_without_files=5 status=stale"
     ]
+
+
+@pytest.mark.parametrize(
+    ("current", "behind", "status"),
+    [
+        (4, 1, "ok"),  # exactly 80 %
+        (3, 1, "partial"),
+        (1, 4, "partial"),
+        (1, 0, "ok"),  # the other four never had a file
+        (0, 5, "stale"),
+    ],
+)
+def test_a_source_is_partial_when_under_eighty_percent_of_its_funds_are_current(
+    tmp_path: Path, current: int, behind: int, status: str
+) -> None:
+    for index, ticker in enumerate(_TICKERS[: current + behind]):
+        day = "2026-12-21" if index < current else "2026-11-24"
+        _store(tmp_path / "raw", ticker, day)
+
+    [row] = source_health(
+        _sources(), _funds(tmp_path), RawStore(tmp_path / "raw").iter_raw(), date(2026, 12, 22)
+    )
+
+    assert row.status == status
+    assert (row.funds_current, row.funds_seen, row.funds_total) == (current, current + behind, 5)
+    assert health_lines([row])[0].endswith(
+        f" funds_current={current}/5 funds_without_files={5 - current - behind} status={status}"
+    )
+
+
+def test_a_fund_behind_over_christmas_is_still_current(tmp_path: Path) -> None:
+    for ticker in _TICKERS:
+        _store(tmp_path / "raw", ticker, "2026-12-23")
+
+    [row] = source_health(
+        _sources(), _funds(tmp_path), RawStore(tmp_path / "raw").iter_raw(), date(2026, 12, 29)
+    )
+
+    assert (row.age, row.status) == (4, "ok")
 
 
 def test_only_daily_collectable_sources_with_their_own_files_are_listed() -> None:
@@ -343,11 +382,12 @@ def test_health_command_reports_the_synthetic_store() -> None:
     lines = _health(RAW_SYNTHETIC, day="2026-11-06").strip().splitlines()
 
     assert (
-        "health: source=syn_csv newest=2026-11-03 age_business_days=3 funds_current=1/2 status=ok"
+        "health: source=syn_csv newest=2026-11-03 age_business_days=3 "
+        "funds_current=1/2 funds_without_files=0 status=partial"
     ) in lines
     assert (
         "health: source=purpose_daily newest=none age_business_days=none "
-        "funds_current=0/12 status=stale"
+        "funds_current=0/12 funds_without_files=12 status=stale"
     ) in lines
     assert not any("syn_pdf" in line or "syn_blocked" in line for line in lines)
 
@@ -358,7 +398,8 @@ def test_health_markdown_is_a_table_of_counts_and_dates(tmp_path: Path) -> None:
     text = _health(tmp_path / "raw", "--format", "markdown")
 
     assert text.startswith(f"## Source health as of {_DAY}\n")
-    assert "| purpose_daily | 2026-10-28 | 39 | 0/12 | stale |" in text
+    assert "| purpose_daily | 2026-10-28 | 39 | 0/12 | 11 | stale |" in text
+    assert "partial when fewer than 80 % of its funds are current" in text
     assert "PRP " not in text
 
 

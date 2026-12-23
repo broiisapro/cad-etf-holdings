@@ -77,13 +77,8 @@ jobs:
           path: data
           ssh-key: ${{ secrets.ETFH_DATA_DEPLOY_KEY }}
 
-      - name: Check the collection date is fresh
-        # A weekday run fails with a clear message when the newest date in the
-        # data repository is more than 4 calendar days old (or missing), so a
-        # stalled collection turns the job red and opens the ops alert.
-        run: ops/check_staleness.sh data
-
       - name: Collect, verify, push and rebuild
+        id: collect
         # ops/actions_collect.sh commits the new raw files with the human's
         # identity through `git -c` (D81). It pushes the daily files before the
         # time-boxed quarterly pass and everything before the build, so neither
@@ -99,6 +94,14 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           ETFH_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: ops/actions_collect.sh data "$COLLECT_DATE"
+
+      - name: Check the collected data is fresh
+        # After the collection, never before it: a stale store must not keep
+        # the next daily files from being fetched. It turns the job red and
+        # opens the alert when the newest data date is more than 4 business
+        # days old (or missing), also when the collection itself failed.
+        if: ${{ !cancelled() && steps.collect.outcome != 'skipped' }}
+        run: ops/check_staleness.sh data
 
       - name: Upload derived aggregates
         # D77: derived aggregates only. The data checkout holds the raw files

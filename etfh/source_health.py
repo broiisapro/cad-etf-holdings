@@ -11,7 +11,10 @@ holdings (D77, D79):
 - **Across runs:** :func:`source_health` reads the raw store and marks a daily
   source stale once its newest data date is more than
   :data:`STALE_AFTER_BUSINESS_DAYS` business days old. Business days are
-  Monday to Friday; the limit absorbs market holidays.
+  Monday to Friday; the limit absorbs market holidays. A source that is not
+  stale is partial when fewer than :data:`PARTIAL_BELOW_PERCENT` percent of its
+  funds are that current (issue #261); a fund that never had a file does not
+  count, because it has not stopped delivering.
 """
 
 from __future__ import annotations
@@ -28,6 +31,7 @@ from etfh.registry import Fund, Source, funds_for_source, is_collectable
 from etfh.types import RawFile, SourceKind
 
 __all__ = [
+    "PARTIAL_BELOW_PERCENT",
     "REFUSAL_LIMIT",
     "STALE_AFTER_BUSINESS_DAYS",
     "RunReport",
@@ -41,6 +45,7 @@ __all__ = [
 
 REFUSAL_LIMIT = 3
 STALE_AFTER_BUSINESS_DAYS = 5
+PARTIAL_BELOW_PERCENT = 80
 _REFUSAL_STATUSES = frozenset({403, 429})
 _HEALTH_KINDS = (SourceKind.daily_holdings, SourceKind.fund_metrics, SourceKind.synthetic)
 
@@ -144,11 +149,25 @@ class SourceHealth:
     newest: date | None
     age: int | None
     funds_current: int
+    funds_seen: int
+    """Funds with at least one file up to that day."""
     funds_total: int
 
     @property
     def stale(self) -> bool:
         return self.age is None or self.age > STALE_AFTER_BUSINESS_DAYS
+
+    @property
+    def partial(self) -> bool:
+        """True when the source delivers, but for too few of its funds."""
+        too_few = self.funds_current * 100 < self.funds_seen * PARTIAL_BELOW_PERCENT
+        return not self.stale and too_few
+
+    @property
+    def status(self) -> str:
+        if self.stale:
+            return "stale"
+        return "partial" if self.partial else "ok"
 
 
 def business_days_since(newest: date, day: date) -> int:
@@ -209,18 +228,20 @@ def source_health(
                     business_days_since(dated, day) <= STALE_AFTER_BUSINESS_DAYS
                     for dated in newest_by_fund.values()
                 ),
+                funds_seen=len(newest_by_fund),
                 funds_total=len(tickers),
             )
         )
     return report
 
 
-def _cells(row: SourceHealth) -> tuple[str, str, str, str]:
+def _cells(row: SourceHealth) -> tuple[str, str, str, str, str]:
     return (
         "none" if row.newest is None else row.newest.isoformat(),
         "none" if row.age is None else str(row.age),
         f"{row.funds_current}/{row.funds_total}",
-        "stale" if row.stale else "ok",
+        str(row.funds_total - row.funds_seen),
+        row.status,
     )
 
 
@@ -228,10 +249,10 @@ def health_lines(rows: Sequence[SourceHealth]) -> list[str]:
     """One ``key=value`` line per source; ``ops/actions_collect.sh`` reads them."""
     lines = []
     for row in rows:
-        newest, age, funds, status = _cells(row)
+        newest, age, funds, never, status = _cells(row)
         lines.append(
             f"health: source={row.source_id} newest={newest} age_business_days={age} "
-            f"funds_current={funds} status={status}"
+            f"funds_current={funds} funds_without_files={never} status={status}"
         )
     return lines
 
@@ -243,13 +264,14 @@ def health_markdown(rows: Sequence[SourceHealth], day: date) -> str:
         lines.append("No daily source to report.")
         return "\n".join(lines) + "\n"
     lines += [
-        "| Source | Newest data date | Age (business days) | Funds current | Status |",
-        "| --- | --- | ---: | ---: | --- |",
+        "| Source | Newest data date | Age (business days) | Funds current | No files | Status |",
+        "| --- | --- | ---: | ---: | ---: | --- |",
     ]
     lines += [f"| {row.source_id} | {' | '.join(_cells(row))} |" for row in rows]
     lines += [
         "",
         f"A daily source is stale after {STALE_AFTER_BUSINESS_DAYS} business days "
-        "without newer data.",
+        f"without newer data, and partial when fewer than {PARTIAL_BELOW_PERCENT} % of "
+        "its funds are current (funds that never had a file do not count).",
     ]
     return "\n".join(lines) + "\n"

@@ -45,7 +45,7 @@ def test_screenshot_script_runs_the_synthetic_demo() -> None:
     assert '"Trends"' in source
 
 
-def test_readme_references_the_week_tab_screenshot() -> None:
+def test_readme_references_the_week_tab_screenshot_and_names_every_tab() -> None:
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     assert "docs/img/week.png" in readme
-    assert "four tabs" in readme
+    assert "six tabs: Fund, This week, Overlap, Heatmap, Owners and Trends" in readme
