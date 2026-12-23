@@ -25,6 +25,11 @@ problem file. As-of dates for files that never parsed fall back to the raw
 hint, then the fetch date in America/Toronto; ``file_version`` follows the
 usual rule.
 
+Two funds can store the same bytes, because some issuers publish one disclosure
+for several unit classes. A parsed frame carries the ticker of the fund it was
+read for, so parsed files and parse failures are kept per source, fund and
+SHA-256, never per SHA-256 alone.
+
 The build also writes an additive ``sources`` table (``source_id``, ``issuer``,
 ``kind``, ``format``) from the config it loaded, which analytics uses for the
 daily-over-quarterly priority and the ``partial`` flag (D53), and the review
@@ -138,6 +143,11 @@ _PERSISTED_NOTES: frozenset[str] = frozenset(
         "exchange_codes",
     }
 )
+
+#: One fund's copy of one file: source id, fund ticker and SHA-256. A parser's
+#: output depends on all three, so the hash alone would mix up funds that store
+#: the same bytes.
+_FileKey = tuple[str, str, str]
 
 DDL_SOURCES = """
 CREATE TABLE IF NOT EXISTS sources (
@@ -400,8 +410,8 @@ def build(
     metrics_validator_fn = metrics_validator
 
     raws = RawStore(raw_root).iter_raw()
-    parsed_cache: dict[str, ParsedFile] = {}
-    parse_failures: dict[str, tuple[str, str]] = {}
+    parsed_cache: dict[_FileKey, ParsedFile] = {}
+    parse_failures: dict[_FileKey, tuple[str, str]] = {}
     qa_rows: list[dict[str, Any]] = []
     records: dict[tuple[str, str, date, str], _Record] = {}
     metrics_cache = _MetricsCache()
@@ -442,26 +452,27 @@ def build(
                     f"no metrics parser for .{raw.ext} files from source {source.id}",
                 )
         else:
-            if raw.sha256 not in parsed_cache and raw.sha256 not in parse_failures:
+            file_key = _file_key(raw)
+            if file_key not in parsed_cache and file_key not in parse_failures:
                 parser = find_parser(raw, source)
                 if parser is None:
                     if not metrics_parsers:
-                        parse_failures[raw.sha256] = (
+                        parse_failures[file_key] = (
                             "no_parser",
                             f"no parser for .{raw.ext} files from source {source.id}",
                         )
                 else:
                     try:
-                        parsed_cache[raw.sha256] = parser.parse(raw)
+                        parsed_cache[file_key] = parser.parse(raw)
                     except Exception as error:
-                        parse_failures[raw.sha256] = (
+                        parse_failures[file_key] = (
                             "parse_error",
                             f"{type(error).__name__}: {error}",
                         )
-            if raw.sha256 in parse_failures:
-                finding = parse_failures[raw.sha256]
+            if file_key in parse_failures:
+                finding = parse_failures[file_key]
             else:
-                parsed = parsed_cache.get(raw.sha256)
+                parsed = parsed_cache.get(file_key)
                 if parsed is not None:
                     as_of_date = parsed.as_of_date
                     if parsed.published_at is not None:
@@ -726,6 +737,10 @@ def _prefetch_figi(security_master: SecurityMaster, records: Iterable[_Record]) 
     frames = [record.candidate.parsed.frame for record in records if record.candidate is not None]
     if frames:
         prefetch(frames)
+
+
+def _file_key(raw: RawFile) -> _FileKey:
+    return (raw.source_id, raw.fund_ticker, raw.sha256)
 
 
 def _fallback_as_of(raw: RawFile) -> date:

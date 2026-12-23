@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
+import pytest
 
 from etfh import qa
 from etfh.build import BuildResult, build
@@ -63,6 +64,51 @@ def _summary(out_dir: Path) -> qa.QaSummary:
         return qa.summarize(connection)
     finally:
         connection.close()
+
+
+def test_two_funds_storing_one_file_both_have_complete_holdings(tmp_path: Path) -> None:
+    raws = [_store(tmp_path / "raw", fund, _CSV.read_bytes()) for fund in _FUNDS]
+    assert raws[0].sha256 == raws[1].sha256
+    result = _build(tmp_path / "raw", tmp_path / "out")
+
+    assert (result.n_included_files, result.n_excluded_files) == (2, 0)
+    rows = _query(
+        tmp_path / "out",
+        "SELECT fund_ticker, count(*), sum(weight) FROM holdings GROUP BY 1 ORDER BY 1",
+    )
+    assert [(fund, count) for fund, count, _weight in rows] == [("SYNA", _ROWS), ("SYNC", _ROWS)]
+    assert [weight for _fund, _count, weight in rows] == pytest.approx([1.0, 1.0], abs=0.005)
+
+    summary = _summary(tmp_path / "out")
+    assert (summary.files_included, summary.files_excluded) == (2, 0)
+    assert qa.exit_code(summary) == 0
+
+
+def test_one_unparseable_file_is_reported_for_both_funds(tmp_path: Path) -> None:
+    for fund in _FUNDS:
+        _store(tmp_path / "raw", fund, b"not a holdings file at all\n")
+    result = _build(tmp_path / "raw", tmp_path / "out")
+
+    assert (result.n_included_files, result.n_excluded_files) == (0, 2)
+    events = _query(
+        tmp_path / "out",
+        'SELECT fund_ticker, "check", severity, excluded, detail FROM qa_events ORDER BY 1',
+    )
+    assert [event[:4] for event in events] == [
+        ("SYNA", "parse_error", "error", True),
+        ("SYNC", "parse_error", "error", True),
+    ]
+    # The message names the stored file, so each fund has to report its own.
+    for fund, *_rest, detail in events:
+        assert f"/{fund}/" in detail
+
+    summary = _summary(tmp_path / "out")
+    assert summary.files_excluded == 2
+    assert [(entry.fund_ticker, len(entry.findings)) for entry in summary.excluded_files] == [
+        ("SYNA", 1),
+        ("SYNC", 1),
+    ]
+    assert qa.exit_code(summary) == 0
 
 
 def test_spotcheck_reads_the_target_funds_own_copy(tmp_path: Path) -> None:
