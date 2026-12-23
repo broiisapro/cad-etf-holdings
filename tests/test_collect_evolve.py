@@ -320,3 +320,23 @@ def test_live_evolve_fetch_and_parse(tmp_path: Path) -> None:
     assert parsed.as_of_date == raws[0].as_of_hint
     assert parsed.frame.height > 10
     assert parsed.notes[0] == "declared_unit=fraction"
+
+
+def test_a_refused_redirect_target_is_collect_error(tmp_path: Path, fake_clock: FakeClock) -> None:
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nDisallow: /private\n")
+        requested.append(request.url.path)
+        return httpx.Response(301, headers={"Location": "/private/evlk"})
+
+    store = RawStore(tmp_path / "raw")
+    with (
+        _client(handler, fake_clock) as client,
+        pytest.raises(CollectError, match="robots.txt disallows"),
+    ):
+        _collector(_source()).fetch(_fund(), date(2026, 10, 17), client, store)
+
+    assert len(requested) == 1
+    assert store.iter_raw() == []
