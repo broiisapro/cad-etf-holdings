@@ -33,7 +33,7 @@ Name proposals come from identifier-backed rows in this build only; approving
 one is a separate human action (D54).
 
 A few parser notes explain how a file was read rather than what it contains
-(``partial_list``, ``weight_capped_percent``, ``commodity_quantity``,
+(``partial_list``, ``commodity_quantity``, ``physical_crypto``,
 ``exchange_codes``). Those are kept as ``qa_events`` ``info`` rows, one per
 note, with the note name as the check and its value as the detail; other notes
 stay on the parsed file only. They never change a file's status.
@@ -126,15 +126,15 @@ __all__ = ["CHANGE_THRESHOLD", "NAME_PROPOSAL_COLUMNS", "BuildResult", "build", 
 CHANGE_THRESHOLD = 0.001
 
 #: Parser notes the build keeps as ``qa_events`` ``info`` rows. They record how
-#: a file was interpreted (a source-declared partial list, a weight the document
-#: printed above 100%, a physical-quantity commodity line, the exchange codes a
-#: parser had to resolve) without changing the file's status. The note name
-#: becomes the check and the text after the first ``=`` becomes the detail.
+#: a file was interpreted (a source-declared partial list, a physical commodity
+#: or crypto line, the exchange codes a parser had to resolve) without changing
+#: the file's status. The note name becomes the check and the text after the
+#: first ``=`` becomes the detail.
 _PERSISTED_NOTES: frozenset[str] = frozenset(
     {
         "partial_list",
-        "weight_capped_percent",
         "commodity_quantity",
+        "physical_crypto",
         "exchange_codes",
     }
 )

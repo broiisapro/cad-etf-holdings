@@ -34,6 +34,8 @@ A holding that is physical bullion ("Gold Bars", "Silver Bullion (1,250 oz)")
 is classed ``commodity``, and the file records the same ``commodity_quantity=``
 note as a daily commodity feed, listing those holdings as printed. QA then
 reports the lines as physical commodities, not as unmatched securities (D82).
+A crypto asset held directly ("Physical Bitcoin") is handled the same way, as
+class ``crypto`` with a ``physical_crypto=`` note (D107).
 """
 
 from __future__ import annotations
@@ -51,7 +53,9 @@ from zoneinfo import ZoneInfo
 import pdfplumber
 import polars as pl
 
+from etfh.parse._physical import CRYPTO_CLASS, crypto_note, is_physical_crypto
 from etfh.registry import Source, load_sources
+from etfh.schema import WEIGHT_BOUND
 from etfh.types import FileFormat, ParsedFile, RawFile, SourceKind
 from etfh.units import WeightUnit, check_unit, normalize_weights
 
@@ -160,7 +164,9 @@ class QpdRules:
 
     name: str = "generic"
     wrapped_names: bool = False
-    max_weight_percent: float = 100.0
+    # Largest number read as a weight from a weight cell. A leveraged or hedged
+    # fund prints a single position above 100%, so it follows the schema bound.
+    max_weight_percent: float = WEIGHT_BOUND * 100.0
     as_of_patterns: tuple[str, ...] = (
         rf"\bas\s+(?:at|of)\s+({_DATE_TOKEN})",
         rf"\bfor\s+the\s+(?:quarter|period|year|six\s+months)\s+ended\s+({_DATE_TOKEN})",
@@ -269,7 +275,6 @@ GLOBALX_RULES = replace(
     DEFAULT_RULES,
     name="globalx_ca",
     wrapped_names=True,
-    max_weight_percent=200.0,
     sector_grouping=False,
     line_tolerance=2.5,
     section_start_patterns=(r"^top\s+(?:\d+\s+)?holdings\b",),
@@ -339,7 +344,6 @@ PURPOSE_RULES = replace(
     column_scope="right",
     orphan_weight_join=True,
     wrapped_names=True,
-    max_weight_percent=150.0,
     sector_grouping=False,
     section_start_patterns=(r"^top\s*(?:\d+\s+)?holdings\b",),
     partial_section_pattern=r"^top\s*(?:\d+\s+)?holdings\b",
@@ -369,7 +373,6 @@ EVOLVE_RULES = replace(
     column_scope="left",
     column_split=348.0,
     wrapped_names=True,
-    max_weight_percent=200.0,
     sector_grouping=False,
     section_start_patterns=(r"^(?:top\s+\d+|all)\s+positions\b",),
     section_end_patterns=(r"^the\s+summary\s+of\s+investment\b",),
@@ -668,6 +671,8 @@ def _is_bullion(name: str) -> bool:
 def _asset_class(name: str) -> str:
     if _is_bullion(name):
         return "commodity"
+    if is_physical_crypto(_NOTE_MARKS.sub("", name)):
+        return CRYPTO_CLASS
     lowered = name.lower()
     if re.match(r"^cash\b", lowered):
         return "cash"
@@ -886,7 +891,7 @@ def _join_orphan_weights(
 
 
 def _weight_cell_value(text: str, rules: QpdRules) -> float | None:
-    """Percent value of a weight cell, allowing issuer-declared overweight lines."""
+    """Percent value of a weight cell, allowing positions above 100% of NAV."""
     if not _NUMERIC_SEGMENT.match(text):
         return None
     value = _number_value(text)
@@ -1304,9 +1309,6 @@ class QpdPdfParser:
             raw_weights.append(row.weight)
             sectors.append(row.sector)
             classes.append(_asset_class(row.name))
-        overweight = sorted({value for value in raw_weights if abs(value) > 100.0})
-        if overweight:
-            raw_weights = [max(-100.0, min(value, 100.0)) for value in raw_weights]
         weights = normalize_weights(raw_weights, WeightUnit.percent)
         count = len(names)
         frame = pl.DataFrame(
@@ -1353,13 +1355,13 @@ class QpdPdfParser:
             default=2,
         )
         notes.append(f"weight_decimals={decimals}")
-        if overweight:
-            rendered = ",".join(f"{value:g}" for value in overweight)
-            notes.append(f"weight_capped_percent={rendered}")
         notes.append("partial_list=true")
         bullion = [name for name, kind in zip(names, classes, strict=True) if kind == "commodity"]
         if bullion:
             notes.append(f"commodity_quantity={'; '.join(bullion)}")
+        crypto = crypto_note(names, classes)
+        if crypto is not None:
+            notes.append(crypto)
         if stated_total is not None and not omit_stated_total:
             stated_total_fraction = stated_total / 100.0
             notes.append(f"stated_total_fraction={stated_total_fraction:.10g}")

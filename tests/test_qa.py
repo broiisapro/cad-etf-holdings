@@ -18,6 +18,7 @@ from etfh.qa import (
     UnmatchedQuality,
     exit_code,
     render,
+    render_markdown,
     summarize,
     unmatched_shares,
 )
@@ -1228,6 +1229,50 @@ def test_physical_commodity_lines_are_non_securities_and_counted(tmp_path: Path)
     assert summary.physical_commodity_lines.weight_sum == pytest.approx(1.0)
     assert summary.balancing_lines.rows == 0
     assert "physical commodity lines: 1 rows, Σ weight 1.0000" in render(summary)
+
+
+def test_physical_crypto_lines_have_their_own_count(tmp_path: Path) -> None:
+    con = _connect(tmp_path, sources=True)
+    _source(con, "evolve_daily", issuer="evolve", kind="daily_holdings")
+    _file_version(con, SHA_A, fund="CRYA", source="evolve_daily")
+    _file_version(con, SHA_B, fund="CRYB", source="evolve_daily")
+    crypto = {"security_id": None, "source": "evolve_daily", "asset_class": "crypto"}
+    _holding(con, 0, fund="CRYA", sha=SHA_A, name="Physical Bitcoin", weight=0.7, **crypto)
+    _holding(
+        con,
+        1,
+        fund="CRYA",
+        source="evolve_daily",
+        sha=SHA_A,
+        security_id=None,
+        name="Northgate Bitcoin ETF",
+        weight=0.3,
+    )
+    # The class alone, without the parser's note, is not evidence.
+    _holding(con, 0, fund="CRYB", sha=SHA_B, name="Physical Ether", weight=1.0, **crypto)
+    _qa_event(
+        con,
+        SHA_A,
+        fund="CRYA",
+        source="evolve_daily",
+        check="physical_crypto",
+        severity="info",
+        detail="Physical Bitcoin",
+        excluded=False,
+    )
+    for frame in (unmatched_shares(con), unmatched_shares(con, date(2026, 12, 31))):
+        totals = dict(zip(frame["fund_ticker"], frame["total_weight"], strict=True))
+        assert totals == pytest.approx({"CRYA": 0.3, "CRYB": 1.0})
+
+    for summary in (summarize(con), summarize(con, asof=date(2026, 12, 31))):
+        assert summary.unmatched_rows == 2
+        assert summary.physical_crypto_lines.rows == 1
+        assert summary.physical_crypto_lines.weight_sum == pytest.approx(0.7)
+        assert summary.physical_commodity_lines.rows == 0
+        text = render(summary)
+        assert "physical crypto lines: 1 rows, Σ weight 0.7000" in text
+        assert "physical commodity lines" not in text
+        assert "**Physical crypto lines:** 1 row(s)" in render_markdown(summary)
 
 
 def test_asof_summary_is_point_in_time_in_every_section(tmp_path: Path) -> None:

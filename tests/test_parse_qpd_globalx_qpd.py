@@ -236,9 +236,8 @@ def test_globalx_hedge_line_already_listed_is_not_added_twice(tmp_path: Path) ->
 def test_globalx_position_above_one_hundred_percent_is_kept(tmp_path: Path) -> None:
     """A leveraged fund's single position must not vanish from the table.
 
-    The frozen schema stops at 100%, so the weight is capped and the note keeps
-    the printed figure; the stated total is still reported, so validation sees
-    that the capped file no longer ties.
+    It keeps its printed weight (D107), so the list still ties to the stated
+    total once the balancing line is carried.
     """
     path = write_globalx_mix_lookalike(
         tmp_path / "leveraged.pdf",
@@ -256,13 +255,15 @@ def test_globalx_position_above_one_hundred_percent_is_kept(tmp_path: Path) -> N
     parsed = _parse(path)
     assert _weights(parsed) == pytest.approx(
         {
-            "Global X Fictional Banks Covered Call ETF": 1.0,
+            "Global X Fictional Banks Covered Call ETF": 1.2362,
             "Cash and Cash Equivalents": 0.0106,
             "Other Assets less Liabilities": -0.2468,
         }
     )
-    assert "weight_capped_percent=123.62" in parsed.notes
+    ParsedHoldings.validate(parsed.frame)
+    assert not any(note.startswith("weight_capped_percent") for note in parsed.notes)
     assert _stated_total(parsed.notes) == pytest.approx(1.0)
+    assert float(parsed.frame["weight"].sum()) == pytest.approx(1.0)
 
 
 def test_globalx_wrapped_names_and_position_captions(tmp_path: Path) -> None:

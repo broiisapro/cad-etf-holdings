@@ -90,6 +90,22 @@ def test_add_is_absent_from_the_previous_portfolio() -> None:
     assert row["window_note"] is None
 
 
+def test_a_leveraged_position_is_an_event_with_its_real_weight() -> None:
+    con = make_con(
+        [
+            portfolio("XFUND", D0, K0, [holding("ISIN:A", 0.9)]),
+            portfolio("XFUND", D1, K1, [holding("ISIN:A", 1.25), holding("ISIN:B", 1.1)]),
+        ]
+    )
+    try:
+        events = large_additions(con)
+    finally:
+        con.close()
+    assert events["event_type"].to_list() == ["increase", "add"]
+    assert events["weight_after"].to_list() == pytest.approx([1.25, 1.1])
+    assert events["delta"].to_list() == pytest.approx([0.35, 1.1])
+
+
 def test_increase_needs_the_weight_change_threshold() -> None:
     con = make_con(
         [

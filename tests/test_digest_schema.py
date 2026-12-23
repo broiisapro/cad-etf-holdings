@@ -288,6 +288,20 @@ def test_a_mutated_document_fails_with_a_precise_message(
     assert expected in str(error.value), f"{description}: {error.value}"
 
 
+@pytest.mark.parametrize(("weight", "valid"), [(1.25, True), (3.0, True), (3.01, False)])
+def test_change_weights_follow_the_holdings_bound(
+    document: dict, weight: float, valid: bool
+) -> None:
+    changes = document["funds"][0]["changes"]
+    index = next(i for i, change in enumerate(changes) if change["change_type"] == "add")
+    # Largest move first is a document rule, so only this line is kept.
+    document["funds"][0]["changes"] = [{**changes[index], "weight_after": weight, "delta": weight}]
+    if valid:
+        validate_digest(document)
+    else:
+        _assert_invalid(document, "funds[0].changes[0].weight_after")
+
+
 def test_an_internal_document_must_disclose_every_fund() -> None:
     doc = _build()
     doc["funds"][0]["securities_disclosed"] = False

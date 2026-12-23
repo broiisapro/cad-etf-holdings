@@ -37,6 +37,7 @@ from typing import Any, NoReturn
 
 from etfh.analytics import FLOW_METHOD
 from etfh.digest.window import known_by, week_start
+from etfh.schema import WEIGHT_BOUND
 
 __all__ = [
     "CHANGE_TYPES",
@@ -313,8 +314,12 @@ def _change(change: object, path: str) -> tuple[str, str, float]:
     kind = _enum(entry["change_type"], f"{path}.change_type", CHANGE_TYPES)
     identifier = _text(entry["security_id"], f"{path}.security_id")
     _text(entry["security_name"], f"{path}.security_name")
-    before = _number(entry["weight_before"], f"{path}.weight_before", minimum=-1.0, maximum=1.0)
-    after = _number(entry["weight_after"], f"{path}.weight_after", minimum=-1.0, maximum=1.0)
+    before = _number(
+        entry["weight_before"], f"{path}.weight_before", minimum=-WEIGHT_BOUND, maximum=WEIGHT_BOUND
+    )
+    after = _number(
+        entry["weight_after"], f"{path}.weight_after", minimum=-WEIGHT_BOUND, maximum=WEIGHT_BOUND
+    )
     delta = _number(entry["delta"], f"{path}.delta")
     if delta != round_value(after - before):
         _fail(

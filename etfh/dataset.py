@@ -185,7 +185,7 @@ TABLE_SPECS: tuple[TableSpec, ...] = (
             ColumnSpec(
                 "overlap",
                 "float",
-                "fraction of fund weight (0-1)",
+                "fraction of fund weight (above 1 for a leveraged fund)",
                 "Pairwise overlap `sum(min(w_a, w_b))` over common security ids.",
             ),
             ColumnSpec(
@@ -238,13 +238,13 @@ TABLE_SPECS: tuple[TableSpec, ...] = (
             ColumnSpec(
                 "top10_weight",
                 "float",
-                "fraction of fund weight (0-1)",
+                "fraction of fund weight (above 1 for a leveraged fund)",
                 "Sum of the ten largest security weights.",
             ),
             ColumnSpec(
                 "hhi",
                 "float",
-                "index (sum of squared weight fractions; 0-1)",
+                "index (sum of squared weight fractions; above 1 for a leveraged fund)",
                 "Herfindahl index over security rows.",
             ),
             ColumnSpec(
@@ -274,7 +274,7 @@ TABLE_SPECS: tuple[TableSpec, ...] = (
             ColumnSpec(
                 "weight",
                 "float",
-                "fraction of fund weight (0-1)",
+                "fraction of fund weight (above 1 for a leveraged fund)",
                 "Summed weight of the sector.",
             ),
             _STALE_COLUMN,
@@ -298,7 +298,7 @@ TABLE_SPECS: tuple[TableSpec, ...] = (
             ColumnSpec(
                 "weight",
                 "float",
-                "fraction of fund weight (0-1)",
+                "fraction of fund weight (above 1 for a leveraged fund)",
                 "Summed weight of the country.",
             ),
             _STALE_COLUMN,
@@ -330,19 +330,19 @@ TABLE_SPECS: tuple[TableSpec, ...] = (
             ColumnSpec(
                 "top10_weight",
                 "float",
-                "fraction of fund weight (0-1)",
+                "fraction of fund weight (above 1 for a leveraged fund)",
                 "Sum of the ten largest security weights.",
             ),
             ColumnSpec(
                 "hhi",
                 "float",
-                "index (sum of squared weight fractions; 0-1)",
+                "index (sum of squared weight fractions; above 1 for a leveraged fund)",
                 "Herfindahl index over security rows.",
             ),
             ColumnSpec(
                 "turnover",
                 "float",
-                "fraction of fund weight (0-1)",
+                "fraction of fund weight (above 1 for a leveraged fund)",
                 "Half the summed absolute weight change against the previous calendar day; "
                 "null on the first known day and whenever either selection is partial or stale.",
             ),

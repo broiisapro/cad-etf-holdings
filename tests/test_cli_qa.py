@@ -113,6 +113,7 @@ def test_json_mirrors_the_numbers_for_machines(synthetic_build: BuildResult) -> 
     assert payload["non_security_lines"] == {
         "balancing": {"rows": 0, "weight_sum": 0.0},
         "physical_commodity": {"rows": 0, "weight_sum": 0.0},
+        "physical_crypto": {"rows": 0, "weight_sum": 0.0},
     }
     assert payload["unmatched_shares"]["daily"]["worst_funds"] == []
     quarterly = payload["unmatched_shares"]["quarterly"]["worst_funds"]

@@ -196,7 +196,8 @@ def heatmap_chart(matrix: pl.DataFrame) -> alt.LayerChart:
         color=alt.Color(
             "overlap:Q",
             title="Overlap",
-            scale=alt.Scale(domain=[0.0, 1.0], scheme="blues"),
+            # Two leveraged funds can overlap by more than 100 %; keep the darkest blue.
+            scale=alt.Scale(domain=[0.0, 1.0], scheme="blues", clamp=True),
         ),
         tooltip=[
             alt.Tooltip("fund_a:N", title="Fund A"),

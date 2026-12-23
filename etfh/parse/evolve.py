@@ -29,6 +29,11 @@ not a market:
   preferred share identified by number: the descriptor is appended to the name.
 - ``NORTHGATE CASH``, ``KESTREL CASH USD`` — a bank deposit, which is cash.
 
+The crypto funds hold the asset itself: ``BITCOIN EQUITY`` named "Physical
+Bitcoin". It is not a security, so the row is classed ``crypto`` and listed in
+the ``physical_crypto=`` note (D107). Units of another crypto ETF and shares of
+crypto companies are ordinary ``EQUITY`` lines and stay securities.
+
 Market codes follow D57: a code that names one venue becomes the exchange MIC
 and the bare symbol stays the ticker; a Bloomberg country-composite code
 (``US``, ``CN``, ``JP``, ...) aggregates several venues, so the row keeps
@@ -61,6 +66,7 @@ from typing import Any
 
 import polars as pl
 
+from etfh.parse._physical import CRYPTO_CLASS, crypto_note, is_physical_crypto
 from etfh.secmaster.identifiers import composite_code, normalize_exchange
 from etfh.types import FileFormat, ParsedFile, RawFile
 from etfh.units import WeightUnit, check_unit, normalize_weights, parse_number
@@ -214,6 +220,8 @@ def _bond_terms(ticker: str) -> str | None:
 
 
 def _asset_class(name: str, ticker: str) -> str:
+    if is_physical_crypto(name):
+        return CRYPTO_CLASS
     tokens = ticker.upper().split()
     last = tokens[-1] if tokens else ""
     # A listed fund may have "Cash" in its name or ticker; a deposit or a cash
@@ -331,6 +339,11 @@ class EvolveParser:
             notes.append(f"unit_check={unit_check.detail()}")
         if exchange_codes:
             notes.append(f"exchange_codes={','.join(sorted(exchange_codes))}")
+        crypto = crypto_note(
+            [row["security_name"] for row in rows], [row["asset_class"] for row in rows]
+        )
+        if crypto is not None:
+            notes.append(crypto)
         count = len(rows)
         frame = pl.DataFrame(
             {

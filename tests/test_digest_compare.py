@@ -35,6 +35,23 @@ def _entry(doc: dict[str, object], ticker: str = "TESTA") -> dict[str, object]:
     return matches[0]
 
 
+def test_a_leveraged_fund_change_above_one_hundred_percent_validates() -> None:
+    con = make_con(
+        [
+            holding("TESTA", "ISIN:AA0000000001", 1.24, as_of=WEEK_START),
+            holding("TESTA", "ISIN:AA0000000001", 1.26, as_of=DAY),
+            holding("TESTA", "ISIN:AA0000000002", -0.26, as_of=DAY),
+        ]
+    )
+    doc = build_digest(con, DAY, public=False, sources=REGISTRY, funds=TESTA)
+    validate_digest(doc)
+    entry = _entry(doc)
+    changes = entry["changes"]
+    assert isinstance(changes, list)
+    assert {change["weight_after"] for change in changes} == {1.26, -0.26}
+    assert entry["top10_weight_start"] == pytest.approx(1.24)
+
+
 def test_counts_turnover_and_change_lines() -> None:
     con = make_con(two_snapshot_store())
     doc = build_digest(con, DAY, public=False, sources=REGISTRY, funds=TESTA)

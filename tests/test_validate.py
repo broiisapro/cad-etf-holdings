@@ -785,8 +785,37 @@ class TestPartialList:
         assert findings == []
 
 
+class TestLeveragedWeights:
+    """D107: a position above 100 % of NAV keeps its real weight."""
+
+    def test_a_leveraged_quarterly_file_ties_to_its_stated_total(self) -> None:
+        findings = validate_file(
+            _parsed(
+                _weighted_frame([1.2362, 0.0106, -0.2468]),
+                notes=["declared_unit=percent", "partial_list=true", "stated_total_fraction=1.0"],
+            ),
+            source=_SOURCES["syn_pdf"],
+            fund_asset_class=AssetClass.equity,
+            config=_CONFIG,
+        )
+        assert _error_checks(findings) == set()
+
+    @pytest.mark.parametrize("weight", [1.25, 3.5])
+    def test_a_daily_file_still_has_to_sum_to_one(
+        self, weight: float, source_factory: Callable[..., Source]
+    ) -> None:
+        findings = validate_file(
+            _parsed(_weighted_frame([weight]), notes=["declared_unit=fraction"]),
+            source=source_factory(),
+            fund_asset_class=AssetClass.equity,
+            config=_CONFIG,
+        )
+        assert {"weight_sum", "weight_sum_over_one"} <= _error_checks(findings)
+        assert ("schema" in _error_checks(findings)) is (weight > 3.0)
+
+
 class TestPartialWeightExemption:
-    """D80a: an evidenced partial daily file may sum up to 1.10."""
+    """D80a, D107: an evidenced partial file may sum up to 1.10."""
 
     def _findings(
         self, total: float, notes: list[str], source_factory: Callable[..., Source]
@@ -839,18 +868,43 @@ class TestPartialWeightExemption:
         assert "partial_weight_exemption" not in _checks(findings)
         assert is_excluded(findings)
 
-    def test_quarterly_files_are_not_exempt(self, source_factory: Callable[..., Source]) -> None:
-        findings = validate_file(
+    def _quarterly_findings(self, total: float, notes: list[str]) -> list[QaFinding]:
+        return validate_file(
             _parsed(
-                _weighted_frame(_weights_summing_to(1.0064, 19)),
-                notes=["declared_unit=percent", "partial_list=true"],
+                _weighted_frame(_weights_summing_to(total, 19)),
+                notes=["declared_unit=percent", "weight_decimals=2", *notes],
             ),
             source=_SOURCES["syn_pdf"],
             fund_asset_class=AssetClass.equity,
             config=_CONFIG,
         )
-        assert "weight_sum_over_one" in _error_checks(findings)
-        assert "partial_weight_exemption" not in _checks(findings)
+
+    @pytest.mark.parametrize("total", [1.0064, 1.0278, 1.0999])
+    def test_a_quarterly_partial_list_is_exempt_too(self, total: float) -> None:
+        """D107: a "Top 25" list of gross positions can sum slightly above 100 %."""
+        findings = self._quarterly_findings(total, ["partial_list=true"])
+        assert not is_excluded(findings)
+        exemptions = [f for f in findings if f.check == "partial_weight_exemption"]
+        assert [f.severity for f in exemptions] == ["info"]
+        assert "exempt from weight_sum_over_one (D107)" in exemptions[0].detail
+
+    def test_a_quarterly_partial_list_above_the_limit_is_excluded(self) -> None:
+        findings = self._quarterly_findings(1.1001, ["partial_list=true"])
+        assert _error_checks(findings) == {"weight_sum_over_one"}
+        assert "above the 1.1 limit (D107)" in next(
+            f.detail for f in findings if f.check == "weight_sum_over_one"
+        )
+
+    def test_a_quarterly_file_without_the_note_is_not_exempt(self) -> None:
+        assert _error_checks(self._quarterly_findings(1.0278, [])) == {"weight_sum_over_one"}
+
+    def test_the_exemption_never_replaces_the_stated_total(self) -> None:
+        """A complete list that sums to 1.05 against a stated 1.00 stays excluded."""
+        findings = self._quarterly_findings(
+            1.05, ["partial_list=true", "stated_total_fraction=1.0"]
+        )
+        assert _error_checks(findings) == {"qpd_stated_total"}
+        assert is_excluded(findings)
 
     def test_the_limit_constant_is_one_point_one(self) -> None:
         assert PARTIAL_WEIGHT_LIMIT == 1.10
