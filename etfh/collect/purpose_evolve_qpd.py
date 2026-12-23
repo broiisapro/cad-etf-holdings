@@ -4,9 +4,9 @@ Purpose publishes a per-fund JSON document index (the ``documents`` field
 carries the quarterly portfolio disclosure URL) and hosts the PDFs on
 ``documents.purposeinvest.com``. Evolve publishes the PDF link on each product
 page and hosts the PDFs on its DigitalOcean Spaces CDN; a page the daily pass
-saved that day (``_evolve_page``) is read instead of asking again. Both PDF hosts answer
-a missing ``/robots.txt`` with 403, which RFC 9309 (D46) treats as "no
-restrictions"; every request still goes through :class:`PoliteClient`.
+saved that day (``_evolve_page``) is read instead of asking again. Both PDF
+hosts answer a missing ``/robots.txt`` with 403, which RFC 9309 (D46) treats
+as "no restrictions"; every request still goes through :class:`PoliteClient`.
 """
 
 from __future__ import annotations
