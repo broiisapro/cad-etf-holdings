@@ -3,9 +3,10 @@
 Purpose publishes a per-fund JSON document index (the ``documents`` field
 carries the quarterly portfolio disclosure URL) and hosts the PDFs on
 ``documents.purposeinvest.com``. Evolve publishes the PDF link on each product
-page and hosts the PDFs on its DigitalOcean Spaces CDN. Both PDF hosts answer
-a missing ``/robots.txt`` with 403, which RFC 9309 (D46) treats as "no
-restrictions"; every request still goes through :class:`PoliteClient`.
+page and hosts the PDFs on its DigitalOcean Spaces CDN; a page the daily pass
+saved that day (``_evolve_page``) is read instead of asking again. Both PDF
+hosts answer a missing ``/robots.txt`` with 403, which RFC 9309 (D46) treats
+as "no restrictions"; every request still goes through :class:`PoliteClient`.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from collections.abc import Sequence
 from datetime import UTC, date, datetime
 from pathlib import Path
 
+from etfh.collect._evolve_page import load_product_page, product_page_url
 from etfh.collect.registry import CollectError
 from etfh.http import HTTPRetryError, PoliteClient, RobotsDisallowedError
 from etfh.registry import Fund, Source, load_sources, require_collectable
@@ -36,7 +38,6 @@ __all__ = [
 _PURPOSE_SOURCE_ID = "purpose_qpd"
 _EVOLVE_SOURCE_ID = "evolve_qpd"
 _PURPOSE_API = "https://www.purposeinvest.com/api/funds/{slug}"
-_EVOLVE_PRODUCT = "https://evolveetfs.com/product/{ticker}/"
 _ANCHOR = re.compile(r'<a\b[^>]*href="([^"]+)"[^>]*>(.*?)</a>', re.IGNORECASE | re.DOTALL)
 _MONTHS = {
     "january": 1,
@@ -415,12 +416,8 @@ class EvolveQpdCollector:
         self.source = source
         return source
 
-    def product_url(self, ticker: str) -> str:
-        return _EVOLVE_PRODUCT.format(ticker=ticker.strip().upper())
-
     def _product_page(self, fund: Fund, client: PoliteClient, source: Source) -> str:
-        stem = fund.params.get("evolve_file_ticker") or fund.ticker
-        product_url = self.product_url(stem)
+        product_url = product_page_url(fund)
         try:
             response = client.get(product_url, source=source)
         except RobotsDisallowedError as exc:
@@ -463,7 +460,8 @@ class EvolveQpdCollector:
     ) -> list[RawFile]:
         source = self._resolve_source(fund)
         require_collectable(source)
-        page = self._product_page(fund, client, source)
+        saved = load_product_page(store, product_page_url(fund), day)
+        page = saved.response.text if saved else self._product_page(fund, client, source)
         pdf_url = evolve_disclosure_url(page)
         if pdf_url is None:
             raise CollectError(

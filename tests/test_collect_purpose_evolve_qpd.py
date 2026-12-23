@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import contextlib
 import copy
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import httpx
 import pytest
 
+from etfh.collect._evolve_page import product_page_url, save_product_page
 from etfh.collect.purpose_evolve_qpd import (
     COLLECTORS,
     EvolveQpdCollector,
@@ -45,7 +46,7 @@ PURPOSE_NEW_PDF = (
     "https://documents.purposeinvest.com/Docs/PDF/quarterly_portfolio_disclosure/en/"
     "Purpose%20Fictional%20Dividend%20Fund%20Quarterly%20Portfolio%20Disclosure%202026-03-31.pdf"
 )
-EVOLVE_PRODUCT_PATH = "/product/CYBX/"
+EVOLVE_PRODUCT_PATH = "/product/cybx/"
 EVOLVE_OLD = (
     "https://evolve-cdn.tor1.cdn.digitaloceanspaces.com/wp-content/uploads/2025/10/"
     "CYBX-EN-QPDSeptember2025.pdf"
@@ -309,7 +310,7 @@ def test_evolve_fetch_stores_newest_pdf(tmp_path: Path, fake_clock: FakeClock) -
     assert len(raw_files) == 1
     assert raw_files[0].url == EVOLVE_NEW
     assert raw_files[0].path.read_bytes() == pdf
-    assert fake_clock.sleeps == [1.0, 1.0]
+    assert fake_clock.sleeps == [10.0, 10.0]
 
 
 def test_evolve_fetch_uses_the_published_file_stem_parameter(
@@ -338,7 +339,7 @@ def test_evolve_fetch_uses_the_published_file_stem_parameter(
     finally:
         client.close()
     assert len(raw_files) == 1
-    assert requested == ["/product/CYBX/"]
+    assert requested == ["/product/cybx/"]
 
 
 def test_evolve_missing_link_is_a_collect_error(tmp_path: Path, fake_clock: FakeClock) -> None:
@@ -656,3 +657,45 @@ def test_purpose_disclosure_entries_reads_both_shapes_and_url_dates() -> None:
     ]
     assert purpose_disclosure_entries({"documents": {}}) == []
     assert purpose_disclosure_entries([]) == []
+
+
+@pytest.mark.parametrize(
+    ("saved_day", "page_requests"),
+    [(None, 1), (date(2026, 7, 1), 0), (date(2026, 6, 30), 1)],
+    ids=["no-saved-page", "saved-that-day", "saved-another-day"],
+)
+def test_evolve_fetch_reads_the_page_saved_that_day(
+    tmp_path: Path, fake_clock: FakeClock, saved_day: date | None, page_requests: int
+) -> None:
+    pdf = write_evolve_lookalike(tmp_path / "evolve.pdf").read_bytes()
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/robots.txt":
+            return httpx.Response(404)
+        requested.append(request.url.path)
+        if request.url.host == "evolveetfs.com":
+            return httpx.Response(200, text=EVOLVE_HTML)
+        return httpx.Response(200, content=pdf, headers={"content-type": "application/pdf"})
+
+    fund = qpd_fund("CYBX", issuer="evolve", source_id="evolve_qpd")
+    store = RawStore(tmp_path / "raw")
+    if saved_day is not None:
+        url = product_page_url(fund)
+        response = httpx.Response(
+            200,
+            text=EVOLVE_HTML,
+            headers={"content-type": "text/html; charset=utf-8"},
+            request=httpx.Request("GET", url),
+        )
+        save_product_page(store, response, url=url, day=saved_day, fetched_at=datetime.now(UTC))
+    collector = EvolveQpdCollector(source=_evolve_source())
+    client = _client(httpx.MockTransport(handler), fake_clock)
+    try:
+        [raw] = collector.fetch(fund, date(2026, 7, 1), client, store)
+    finally:
+        client.close()
+
+    assert raw.url == EVOLVE_NEW
+    assert requested.count(EVOLVE_PRODUCT_PATH) == page_requests
+    assert len(requested) == page_requests + 1  # the PDF

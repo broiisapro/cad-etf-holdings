@@ -29,7 +29,7 @@ CONFIG_DIR = Path(__file__).resolve().parent.parent / "config"
 FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "issuers" / "evolve"
 CSV_BYTES = (FIXTURE_DIR / "lookalike.csv").read_bytes()
 PAGE_BYTES = (FIXTURE_DIR / "lookalike_page.html").read_bytes()
-PAGE_PATH = "/product/evlk"
+PAGE_PATH = "/product/evlk/"
 CSV_PATH = "/wp-content/uploads/holdings/EVLK.csv"
 USER_AGENT = "cad-etf-holdings-tests (https://example.com)"
 
@@ -273,7 +273,7 @@ def test_fund_file_ticker_parameter_sets_the_published_csv_stem(
         if request.url.path == "/robots.txt":
             return httpx.Response(404)
         requests.append(request)
-        if request.url.path == "/product/evlk":
+        if request.url.path == "/product/evlk/":
             return httpx.Response(200, content=PAGE_BYTES, headers={"content-type": "text/html"})
         if request.url.path == "/wp-content/uploads/holdings/EVLK.csv":
             return httpx.Response(
@@ -286,7 +286,7 @@ def test_fund_file_ticker_parameter_sets_the_published_csv_stem(
     assert len(raws) == 1
     assert raws[0].fund_ticker == "EVLK.U"
     assert [request.url.path for request in requests] == [
-        "/product/evlk",
+        "/product/evlk/",
         "/wp-content/uploads/holdings/EVLK.csv",
     ]
 
@@ -320,3 +320,23 @@ def test_live_evolve_fetch_and_parse(tmp_path: Path) -> None:
     assert parsed.as_of_date == raws[0].as_of_hint
     assert parsed.frame.height > 10
     assert parsed.notes[0] == "declared_unit=fraction"
+
+
+def test_a_refused_redirect_target_is_collect_error(tmp_path: Path, fake_clock: FakeClock) -> None:
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nDisallow: /private\n")
+        requested.append(request.url.path)
+        return httpx.Response(301, headers={"Location": "/private/evlk"})
+
+    store = RawStore(tmp_path / "raw")
+    with (
+        _client(handler, fake_clock) as client,
+        pytest.raises(CollectError, match="robots.txt disallows"),
+    ):
+        _collector(_source()).fetch(_fund(), date(2026, 10, 17), client, store)
+
+    assert len(requested) == 1
+    assert store.iter_raw() == []

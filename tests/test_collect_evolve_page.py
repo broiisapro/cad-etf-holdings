@@ -61,6 +61,8 @@ class _Site:
         if path == "/robots.txt":
             return httpx.Response(404)
         self.paths.append(path)
+        if path.startswith("/product/") and not path.endswith("/"):
+            return httpx.Response(301, headers={"Location": f"{path}/"})
         if path.startswith("/product/"):
             headers = {"content-type": "text/html; charset=UTF-8", **self.headers}
             return httpx.Response(200, content=self.page.encode(), headers=headers)
@@ -173,7 +175,7 @@ def _run(monkeypatch: pytest.MonkeyPatch, site: _Site, tmp_path: Path, command: 
     return result.output.strip().splitlines()
 
 
-_ONE_EACH = Counter({f"/product/{stem.lower()}": 1 for _, stem in FUNDS})
+_ONE_EACH = Counter({f"/product/{stem.lower()}/": 1 for _, stem in FUNDS})
 
 
 def test_both_passes_request_each_product_page_once(
@@ -197,6 +199,29 @@ def test_both_passes_request_each_product_page_once(
     assert all(raw.fetched_at < between + timedelta(seconds=2) for raw in metrics)
     assert len(_stored(store, "evolve_daily")) == len(FUNDS)
     assert verify_raw_store(store.root).ok
+
+
+def test_the_slashless_page_url_costs_two_requests_and_ours_one(tmp_path: Path) -> None:
+    before, after = _Site(), _Site()
+    url = product_page_url(_fund())
+    with _client(before) as client:
+        client.get(url.rstrip("/"), source=_source("evolve_daily"))
+    with _client(after) as client:
+        response = client.get(url, source=_source("evolve_daily"))
+
+    assert before.paths == ["/product/evla", "/product/evla/"]
+    assert after.paths == ["/product/evla/"]
+    assert str(response.url) == url
+
+
+def test_the_saved_page_is_keyed_by_fund_and_keeps_the_final_url(tmp_path: Path) -> None:
+    store = RawStore(tmp_path / "raw")
+    _daily(_Site(), store)
+
+    assert _saved_meta(tmp_path).is_file()
+    [page] = _metrics(_Site(), store)
+    assert page.url == "https://evolveetfs.com/product/evla/"
+    assert _meta(store, page)["url"] == page.url
 
 
 def test_the_holdings_pass_alone_stores_no_metrics(
@@ -336,7 +361,7 @@ def test_a_shared_fetch_second_keeps_both_sidecars(tmp_path: Path) -> None:
         {"day": "2026-10-22"},
         {"fetched_at": (datetime.now(UTC) - timedelta(hours=25)).isoformat()},
         {"sha256": "0" * 64},
-        {"url": "https://evolveetfs.com/product/other"},
+        {"url": "https://evolveetfs.com/product/other/"},
         {"fetched_at": "yesterday"},
     ],
     ids=["another-day", "too-old", "damaged", "another-page", "unreadable"],
@@ -349,7 +374,7 @@ def test_an_unusable_saved_page_is_requested_again(tmp_path: Path, changes: dict
     assert load_product_page(store, product_page_url(_fund()), DAY) is None
     site = _Site()
     assert len(_metrics(site, store)) == 1
-    assert site.paths == ["/product/evla"]
+    assert site.paths == ["/product/evla/"]
 
 
 def test_a_page_the_holdings_pass_could_not_fetch_is_requested_again(tmp_path: Path) -> None:
@@ -364,7 +389,7 @@ def test_a_page_the_holdings_pass_could_not_fetch_is_requested_again(tmp_path: P
 
     site = _Site()
     assert len(_metrics(site, store)) == 1
-    assert site.paths == ["/product/evla"]
+    assert site.paths == ["/product/evla/"]
 
 
 def test_a_page_that_cannot_be_saved_does_not_cost_the_holdings_file(tmp_path: Path) -> None:
@@ -374,7 +399,7 @@ def test_a_page_that_cannot_be_saved_does_not_cost_the_holdings_file(tmp_path: P
     assert len(_daily(_Site(), store)) == 1
     site = _Site()
     assert len(_metrics(site, store)) == 1
-    assert site.paths == ["/product/evla"]
+    assert site.paths == ["/product/evla/"]
 
 
 def test_a_not_allowed_metrics_source_stores_nothing_from_a_saved_page(tmp_path: Path) -> None:
