@@ -63,7 +63,7 @@ _PAIR_SCHEMA: dict[str, DataTypeClass | DataType] = {
 
 @dataclass(frozen=True, slots=True)
 class FundTrendPoint:
-    """The latest row of a fund's concentration and turnover series."""
+    """The latest current row of a fund's concentration and turnover series."""
 
     asof: date
     as_of_date: date
@@ -76,7 +76,7 @@ class FundTrendPoint:
 
 @dataclass(frozen=True, slots=True)
 class PairTrendPoint:
-    """The latest row of a pair's overlap series."""
+    """The latest current row of a pair's overlap series."""
 
     asof: date
     as_of_date_a: date
@@ -86,8 +86,13 @@ class PairTrendPoint:
     partial: bool
 
 
-def _coverage(partial: bool) -> str:
-    return "Top holdings only" if partial else "Full portfolio"
+def _coverage(row: dict[str, Any]) -> str:
+    label = "Top holdings only" if row["partial"] else "Full portfolio"
+    return f"{label} (stale)" if row["stale"] else label
+
+
+def _optional_count(value: object) -> int | None:
+    return None if value is None else int(cast(int, value))
 
 
 def _optional_number(value: object) -> float | None:
@@ -97,10 +102,11 @@ def _optional_number(value: object) -> float | None:
 
 
 def latest_fund_point(frame: pl.DataFrame) -> FundTrendPoint | None:
-    """The last row of ``fund_trends`` output, or ``None`` for an empty series."""
-    if frame.is_empty():
+    """The last row of ``fund_trends`` output that is not stale, or ``None``."""
+    current = [row for row in frame.iter_rows(named=True) if not row["stale"]]
+    if not current:
         return None
-    row = frame.row(frame.height - 1, named=True)
+    row = current[-1]
     return FundTrendPoint(
         asof=cast(date, row["asof"]),
         as_of_date=cast(date, row["as_of_date"]),
@@ -113,10 +119,11 @@ def latest_fund_point(frame: pl.DataFrame) -> FundTrendPoint | None:
 
 
 def latest_pair_point(frame: pl.DataFrame) -> PairTrendPoint | None:
-    """The last row of ``pair_trends`` output, or ``None`` for an empty series."""
-    if frame.is_empty():
+    """The last row of ``pair_trends`` output that is not stale, or ``None``."""
+    current = [row for row in frame.iter_rows(named=True) if not row["stale"]]
+    if not current:
         return None
-    row = frame.row(frame.height - 1, named=True)
+    row = current[-1]
     return PairTrendPoint(
         asof=cast(date, row["asof"]),
         as_of_date_a=cast(date, row["as_of_date_a"]),
@@ -135,11 +142,11 @@ def fund_trends_table(frame: pl.DataFrame) -> pl.DataFrame:
             {
                 "As of": cast(date, row["asof"]).isoformat(),
                 "Portfolio date": cast(date, row["as_of_date"]).isoformat(),
-                "Holdings": format_count(int(row["n_holdings"])),
+                "Holdings": format_count(_optional_count(row["n_holdings"])),
                 "Top 10 weight": percent(_optional_number(row["top10_weight"])),
                 "HHI": format_number(_optional_number(row["hhi"]), 4),
                 "Turnover": percent(_optional_number(row["turnover"])),
-                "Coverage": _coverage(bool(row["partial"])),
+                "Coverage": _coverage(row),
             }
         )
     return pl.DataFrame(rows, schema=_FUND_SCHEMA)
@@ -155,8 +162,8 @@ def pair_trends_table(frame: pl.DataFrame) -> pl.DataFrame:
                 "Portfolio date A": cast(date, row["as_of_date_a"]).isoformat(),
                 "Portfolio date B": cast(date, row["as_of_date_b"]).isoformat(),
                 "Overlap": percent(_optional_number(row["overlap"])),
-                "Common holdings": format_count(int(row["n_common"])),
-                "Coverage": _coverage(bool(row["partial"])),
+                "Common holdings": format_count(_optional_count(row["n_common"])),
+                "Coverage": _coverage(row),
             }
         )
     return pl.DataFrame(rows, schema=_PAIR_SCHEMA)

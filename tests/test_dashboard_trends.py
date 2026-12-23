@@ -75,6 +75,7 @@ def _sample_fund_series() -> pl.DataFrame:
             "hhi": [0.050719, 0.047044, 0.047044],
             "turnover": [None, 0.15, 0.0],
             "partial": [False, True, False],
+            "stale": [False, False, False],
         },
         schema={
             "asof": pl.Date,
@@ -84,6 +85,7 @@ def _sample_fund_series() -> pl.DataFrame:
             "hhi": pl.Float64,
             "turnover": pl.Float64,
             "partial": pl.Boolean,
+            "stale": pl.Boolean,
         },
     )
 
@@ -97,6 +99,7 @@ def _sample_pair_series() -> pl.DataFrame:
             "overlap": [0.2725, 0.2655],
             "n_common": [8, 10],
             "partial": [False, True],
+            "stale": [False, False],
         },
         schema={
             "asof": pl.Date,
@@ -105,6 +108,7 @@ def _sample_pair_series() -> pl.DataFrame:
             "overlap": pl.Float64,
             "n_common": pl.Int64,
             "partial": pl.Boolean,
+            "stale": pl.Boolean,
         },
     )
 

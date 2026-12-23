@@ -59,6 +59,7 @@ _HISTORY_SCHEMA: dict[str, DataTypeClass | DataType] = {
     "Total value": pl.String,
     "Partial funds": pl.String,
     "Partial weight": pl.String,
+    "Stale funds": pl.String,
 }
 
 _BASE_HISTORY_COLUMNS = ("As of", "Funds", "Total weight", "Funds with value", "Total value")
@@ -131,7 +132,7 @@ def owners_table(frame: pl.DataFrame) -> pl.DataFrame:
 
 
 def owner_totals(frame: pl.DataFrame) -> OwnerTotals:
-    """Sum the complete-owner rows of one snapshot (never include partial rows)."""
+    """Sum the current complete-owner rows of one snapshot (never partial or stale ones)."""
     if frame.is_empty():
         return OwnerTotals(
             n_funds=0,
@@ -162,7 +163,12 @@ def owner_totals(frame: pl.DataFrame) -> OwnerTotals:
 
 
 def history_table(frame: pl.DataFrame, *, include_partial: bool = False) -> pl.DataFrame:
-    """Daily ownership summary; partial columns appear only when requested."""
+    """Daily ownership summary; partial columns appear only when requested.
+
+    ``Stale funds`` names the funds left out of a day's totals and appears only
+    when there is one in the window.
+    """
+    show_stale = bool(frame["stale_funds"].list.len().sum())
     rows: list[dict[str, Any]] = []
     for row in frame.iter_rows(named=True):
         entry: dict[str, Any] = {
@@ -175,11 +181,13 @@ def history_table(frame: pl.DataFrame, *, include_partial: bool = False) -> pl.D
         if include_partial:
             entry["Partial funds"] = format_count(int(row["n_partial_funds"]))
             entry["Partial weight"] = percent(_number(row["partial_weight"]))
+        if show_stale:
+            entry["Stale funds"] = ", ".join(row["stale_funds"]) or MISSING
         rows.append(entry)
     columns = (
         _BASE_HISTORY_COLUMNS + _PARTIAL_HISTORY_COLUMNS
         if include_partial
         else _BASE_HISTORY_COLUMNS
-    )
+    ) + (("Stale funds",) if show_stale else ())
     schema = {name: _HISTORY_SCHEMA[name] for name in columns}
     return pl.DataFrame(rows, schema=schema)
