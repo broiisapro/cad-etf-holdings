@@ -2,8 +2,9 @@
 # Time budgets shared by ops/actions_collect.sh and ops/run_collect.sh.
 #
 # Sourced, not run. The daily pass takes most of a run and grows with the
-# universe (each Evolve fund costs three requests at the recorded 10-second
-# interval), so the quarterly pass gets what is left of the target instead of a
+# universe (each Evolve fund costs two requests at the recorded 10-second
+# interval: its product page, which the metrics pass reuses, and its holdings
+# file), so the quarterly pass gets what is left of the target instead of a
 # fixed number. With the build and QA after it, a run aims at about 30 minutes
 # and stays clear of the workflow's 45-minute limit.
 

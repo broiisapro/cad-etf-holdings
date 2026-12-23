@@ -22,9 +22,9 @@
 # Before the build, `etfh sources --health` says how current every daily source
 # is (counts and dates only); the table goes to the job summary. When the
 # workflow also sets ETFH_RUN_URL and GITHUB_TOKEN, ops/alert_issue.sh keeps one
-# tracking issue per stale source (key source-<id>) and closes it on recovery.
-# A stale source alone does not turn the run red, so a known outage cannot hide
-# a new failure.
+# tracking issue per stale or partly delivering source (key source-<id>) and
+# closes it on recovery. Such a source alone does not turn the run red, so a
+# known outage cannot hide a new failure.
 #
 # Requires ETFH_USER_AGENT, ETFH_GIT_NAME and ETFH_GIT_EMAIL (repository
 # variables in the workflow; identity is passed with `git -c`, so no git config
@@ -129,10 +129,11 @@ note_failure() {
     COLLECT_FAILED="$COLLECT_FAILED $1"
 }
 
-# One tracking issue per stale daily source (issue #250). alert_issue.sh
-# comments once per distinct link, so the link of a stale source names the ISO
-# week, not the run: one comment a week however often the workflow runs.
-# Its stdin is closed so that gh cannot swallow the rest of the report.
+# One tracking issue per daily source that is stale (issue #250) or delivers only
+# some of its funds (issue #261). alert_issue.sh comments once per distinct
+# link, so the link of such a source names the ISO week, not the run: one comment
+# a week however often the workflow runs. Its stdin is closed so that gh cannot
+# swallow the rest of the report.
 alert_sources() {
     local report="$1" line source_id title week_url status=0
     week_url="${ETFH_RUN_URL%/runs/*}/workflows/collect.yml?week=$(date -u +%G-W%V)"
@@ -145,7 +146,10 @@ alert_sources() {
         source_id="${source_id%% *}"
         title="Daily source $source_id has stopped delivering"
         case "$line" in
-            *" status=stale")
+            *" status=partial") title="Daily source $source_id delivers only some of its funds" ;;
+        esac
+        case "$line" in
+            *" status=stale" | *" status=partial")
                 ops/alert_issue.sh open "source-$source_id" "$title" "$week_url" </dev/null ||
                     status=1
                 ;;

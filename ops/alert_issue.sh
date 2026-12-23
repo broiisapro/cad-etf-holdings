@@ -11,10 +11,15 @@
 #
 # Uses the gh CLI with GITHUB_TOKEN (the workflow job token). There is at most
 # one open issue per KEY, labelled ops-alert and carrying a hidden key marker
-# in its body. The first failure creates the issue and adds a comment with the
-# run link and UTC date; later failures add another comment to the same issue
-# instead of opening a new one. Repeating open for a run that is already
-# recorded is a no-op. close comments "recovered in <run>" and closes the open
+# in its body. A missing label is created; if that fails too, the issue is
+# opened without it, because an alert without a label beats no alert. An
+# unlabelled issue counts only when the workflow's own account opened it:
+# anybody can paste a marker into a public issue.
+#
+# The first failure creates the issue and adds a comment with the run link and
+# UTC date; later failures add another comment to the same issue instead of
+# opening a new one. Repeating open for a run that is already recorded is a
+# no-op. close comments "recovered in <run>" and closes the open
 # issue; with no open issue it does nothing. Both commands are idempotent.
 #
 # The private data repository is never read or printed here (D77).
@@ -61,15 +66,33 @@ if ! command -v gh >/dev/null 2>&1; then
     fail "gh CLI is not on PATH"
 fi
 
+LABEL="ops-alert"
 RUN_DATE="${ALERT_DATE:-$(date -u +%Y-%m-%d)}"
 KEY_MARKER="<!-- ops-alert key: $KEY -->"
 FAILURE_MARKER="<!-- ops-alert failure: $RUN_URL -->"
 RECOVERY_MARKER="<!-- ops-alert recovery: $RUN_URL -->"
 
-# Print the number of the open ops-alert issue carrying this key's marker.
+# Print the number of the open alert issue carrying this key's marker.
 find_open_issue() {
-    gh issue list --state open --label ops-alert --limit 100 --json number,body \
-        --jq "([.[] | select(.body | contains(\"$KEY_MARKER\"))] | .[0].number) // empty"
+    gh issue list --state open --limit 1000 --json number,body,labels,author \
+        --jq "([.[] | select(.body | contains(\"$KEY_MARKER\"))
+            | select(any(.labels[]; .name == \"$LABEL\") or .author.login == \"app/github-actions\")]
+            | .[0].number) // empty"
+}
+
+# Create the alert issue with body $1 and print its URL. gh refuses an unknown
+# label before it creates anything, so trying again cannot leave two issues.
+create_issue() {
+    if gh issue create --title "$TITLE" --body "$1" --label "$LABEL"; then
+        return 0
+    fi
+    echo "etfh: warning: could not open the alert with label $LABEL; creating the label" >&2
+    if gh label create "$LABEL" --color d93f0b --description "Automated failure alerts" >&2 &&
+        gh issue create --title "$TITLE" --body "$1" --label "$LABEL"; then
+        return 0
+    fi
+    echo "etfh: warning: opening the alert without label $LABEL" >&2
+    gh issue create --title "$TITLE" --body "$1"
 }
 
 if [ "$ACTION" = "open" ]; then
@@ -80,7 +103,7 @@ if [ "$ACTION" = "open" ]; then
 This issue is maintained by \`ops/alert_issue.sh\`. New failing runs are added as comments with the run link and date; it closes automatically when a run succeeds again.
 
 $KEY_MARKER"
-        url="$(gh issue create --title "$TITLE" --body "$body" --label ops-alert)"
+        url="$(create_issue "$body")"
         number="${url##*/}"
         case "$number" in
             "" | *[!0-9]*) fail "could not determine the issue number from gh output: $url" ;;
