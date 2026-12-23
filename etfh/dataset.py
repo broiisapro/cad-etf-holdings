@@ -32,6 +32,8 @@ import polars as pl
 
 from etfh import __version__, analytics
 from etfh.asof import cutoff_utc
+from etfh.quarterly import PUBLICATION_LAG_DAYS, RECHECK_DAYS
+from etfh.source_health import STALE_AFTER_BUSINESS_DAYS
 from etfh.trends import fund_trends
 
 __all__ = [
@@ -44,6 +46,7 @@ __all__ = [
     "PUBLICATION_POLICY",
     "SECURITY_LEVEL_COLUMNS",
     "SHA256SUMS_NAME",
+    "STALENESS_RULE",
     "TABLE_SPECS",
     "ColumnSpec",
     "DatasetBuildResult",
@@ -53,7 +56,10 @@ __all__ = [
 ]
 
 DATASET_NAME = "cad-etf-holdings-derived-aggregates"
-DATASET_SCHEMA_VERSION = 1
+#: Version 2 adds ``stale`` to every portfolio table and the two portfolio dates
+#: to ``overlap_matrix``, all after the version 1 columns, and leaves the figures
+#: of stale ``trends`` rows null.
+DATASET_SCHEMA_VERSION = 2
 DATA_DICTIONARY_NAME = "DATA_DICTIONARY.md"
 MANIFEST_NAME = "manifest.json"
 SHA256SUMS_NAME = "SHA256SUMS"
@@ -85,6 +91,17 @@ AS_OF_RULE = (
     "produce byte-identical files."
 )
 
+STALENESS_RULE = (
+    "The as-of rule selects the newest portfolio known by the cutoff, however old. "
+    f"`stale` is true when that portfolio is more than {STALE_AFTER_BUSINESS_DAYS} business "
+    "days old (Monday to Friday) at the row's as-of date. Quarterly disclosures cover "
+    "the first and third fiscal quarters, so one is stale once the list two quarter-ends "
+    f"later should be available: {PUBLICATION_LAG_DAYS} days for publication plus "
+    f"{RECHECK_DAYS} for collection. A stale row describes "
+    "the portfolio of its own date, not the fund today: leave it out of totals, averages "
+    "and rankings across funds."
+)
+
 #: Decimal places every float column is rounded to for stable file bytes.
 _ROUND_DECIMALS = 6
 
@@ -109,7 +126,7 @@ METHOD_LABELS: tuple[tuple[str, str], ...] = (
         "turnover",
         "`0.5 * sum(|w_t - w_prev|)` over securities only, comparing the selected "
         "portfolio with the previous calendar day; null on the first known day and "
-        "whenever either side is partial.",
+        "whenever either side is partial or stale.",
     ),
     (
         "hhi",
@@ -131,6 +148,14 @@ class ColumnSpec:
     dtype: str
     unit: str
     description: str
+
+
+_STALE_COLUMN = ColumnSpec(
+    "stale",
+    "boolean",
+    "flag",
+    "True when the selected portfolio is too old to be current; see the staleness rule.",
+)
 
 
 @dataclass(frozen=True)
@@ -168,6 +193,24 @@ TABLE_SPECS: tuple[TableSpec, ...] = (
                 "boolean",
                 "flag",
                 "True when either fund's selected version is partial or a quarterly list.",
+            ),
+            ColumnSpec(
+                "as_of_date_a",
+                "date",
+                "date (YYYY-MM-DD)",
+                "Portfolio date of `fund_a`, or null when no portfolio is known.",
+            ),
+            ColumnSpec(
+                "as_of_date_b",
+                "date",
+                "date (YYYY-MM-DD)",
+                "Portfolio date of `fund_b`, or null when no portfolio is known.",
+            ),
+            ColumnSpec(
+                "stale",
+                "boolean",
+                "flag",
+                "True when either portfolio is too old to be current; see the staleness rule.",
             ),
         ),
     ),
@@ -210,6 +253,7 @@ TABLE_SPECS: tuple[TableSpec, ...] = (
                 "flag",
                 "True for a quarterly top-holdings list or a flagged partial daily file.",
             ),
+            _STALE_COLUMN,
         ),
     ),
     TableSpec(
@@ -233,6 +277,7 @@ TABLE_SPECS: tuple[TableSpec, ...] = (
                 "fraction of fund weight (0-1)",
                 "Summed weight of the sector.",
             ),
+            _STALE_COLUMN,
         ),
     ),
     TableSpec(
@@ -256,6 +301,7 @@ TABLE_SPECS: tuple[TableSpec, ...] = (
                 "fraction of fund weight (0-1)",
                 "Summed weight of the country.",
             ),
+            _STALE_COLUMN,
         ),
     ),
     TableSpec(
@@ -263,7 +309,8 @@ TABLE_SPECS: tuple[TableSpec, ...] = (
         description=(
             "Daily concentration and turnover series per fund over every calendar as-of "
             "date from the earliest portfolio known by the cutoff through the release's "
-            "as-of date; weekends and holidays repeat the latest portfolio known by then."
+            "as-of date; weekends and holidays repeat the latest portfolio known by then. The "
+            "figures of a row whose portfolio is stale on its query date are null."
         ),
         columns=(
             ColumnSpec("fund", "string", "fund ticker", "Fund ticker."),
@@ -297,7 +344,7 @@ TABLE_SPECS: tuple[TableSpec, ...] = (
                 "float",
                 "fraction of fund weight (0-1)",
                 "Half the summed absolute weight change against the previous calendar day; "
-                "null on the first known day and whenever either selection is partial.",
+                "null on the first known day and whenever either selection is partial or stale.",
             ),
             ColumnSpec(
                 "partial",
@@ -305,6 +352,7 @@ TABLE_SPECS: tuple[TableSpec, ...] = (
                 "flag",
                 "True for a quarterly top-holdings list or a flagged partial daily file.",
             ),
+            _STALE_COLUMN,
         ),
     ),
     TableSpec(
@@ -365,6 +413,9 @@ _OVERLAP_SCHEMA: dict[str, Any] = {
     "fund_b": pl.String,
     "overlap": pl.Float64,
     "partial": pl.Boolean,
+    "as_of_date_a": pl.Date,
+    "as_of_date_b": pl.Date,
+    "stale": pl.Boolean,
 }
 
 _CONCENTRATION_SCHEMA: dict[str, Any] = {
@@ -374,6 +425,7 @@ _CONCENTRATION_SCHEMA: dict[str, Any] = {
     "top10_weight": pl.Float64,
     "hhi": pl.Float64,
     "partial": pl.Boolean,
+    "stale": pl.Boolean,
 }
 
 _SECTOR_SCHEMA: dict[str, Any] = {
@@ -381,6 +433,7 @@ _SECTOR_SCHEMA: dict[str, Any] = {
     "as_of_date": pl.Date,
     "sector": pl.String,
     "weight": pl.Float64,
+    "stale": pl.Boolean,
 }
 
 _COUNTRY_SCHEMA: dict[str, Any] = {
@@ -388,6 +441,7 @@ _COUNTRY_SCHEMA: dict[str, Any] = {
     "as_of_date": pl.Date,
     "country": pl.String,
     "weight": pl.Float64,
+    "stale": pl.Boolean,
 }
 
 _TRENDS_SCHEMA: dict[str, Any] = {
@@ -399,6 +453,7 @@ _TRENDS_SCHEMA: dict[str, Any] = {
     "hhi": pl.Float64,
     "turnover": pl.Float64,
     "partial": pl.Boolean,
+    "stale": pl.Boolean,
 }
 
 _FLOWS_SCHEMA: dict[str, Any] = {
@@ -518,6 +573,10 @@ def render_data_dictionary(
         "",
         AS_OF_RULE,
         "",
+        "## Staleness rule",
+        "",
+        STALENESS_RULE,
+        "",
         "## Publication policy (D79)",
         "",
         PUBLICATION_POLICY,
@@ -596,6 +655,7 @@ def _concentration_frame(snapshots: Mapping[str, _FundSnapshot]) -> pl.DataFrame
                 "top10_weight": metrics.top10_weight,
                 "hhi": metrics.hhi,
                 "partial": metrics.partial,
+                "stale": metrics.stale,
             }
         )
     frame = pl.DataFrame(rows, schema=_CONCENTRATION_SCHEMA)
@@ -620,6 +680,7 @@ def _breakdown_frame(
                     "as_of_date": snapshot.metrics.as_of_date,
                     key_column: row["key"],
                     "weight": row["weight"],
+                    "stale": row["stale"],
                 }
             )
     frame = pl.DataFrame(rows, schema=schema)
@@ -651,6 +712,7 @@ def _trends_frame(
                     "hhi": row["hhi"],
                     "turnover": row["turnover"],
                     "partial": row["partial"],
+                    "stale": row["stale"],
                 }
             )
     frame = pl.DataFrame(rows, schema=_TRENDS_SCHEMA)
@@ -751,6 +813,7 @@ def _manifest(
         "dataset": DATASET_NAME,
         "asof": asof.isoformat(),
         "as_of_rule": AS_OF_RULE,
+        "staleness_rule": STALENESS_RULE,
         "versions": {
             "dataset_schema": DATASET_SCHEMA_VERSION,
             "package": __version__,
