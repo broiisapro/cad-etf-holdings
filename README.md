@@ -6,7 +6,7 @@ cad-etf-holdings collects the portfolio holdings Canadian ETF issuers publish, n
 
 ![Dashboard overlap view: two synthetic funds share 24.84% of their portfolios](docs/img/overlap.png)
 
-Releases `v1.0.0` to `v1.2.0` are tagged; Phase 4 ([depth and coverage](docs/epic-08-phase-4.md)) is on `main` and not yet tagged. Scheduled collection and the weekly Pages build are switched on. Publishing real derived aggregates (Pages or dataset release) is off.
+Releases `v1.0.0` to `v1.3.0` are tagged; `v1.3.0` is Phase 4 ([depth and coverage](docs/epic-08-phase-4.md)). Scheduled collection and the weekly Pages build are switched on. Publishing real derived aggregates (Pages or dataset release) is off.
 
 ## What it does
 
