@@ -80,6 +80,24 @@ def test_overlap_excludes_cash_and_derivative_ids() -> None:
     assert result.overlap == pytest.approx(0.65)
 
 
+def test_leveraged_weights_are_not_clipped() -> None:
+    """A 1.25x fund of one holding has more than 100 % in it (D107)."""
+    rows = [
+        holding("LEVA", "ISIN:A", 1.25),
+        holding("LEVA", None, -0.25, asset_class="other", name="Other Assets less Liabilities"),
+        holding("LEVB", "ISIN:A", 1.10),
+        holding("PLAIN", "ISIN:A", 0.40),
+    ]
+    con = make_con(rows)
+    assert analytics.overlap(con, "LEVA", "LEVB", AS_OF).overlap == pytest.approx(1.10)
+    assert analytics.overlap(con, "LEVA", "PLAIN", AS_OF).overlap == pytest.approx(0.40)
+    matrix = analytics.overlap_matrix(con, ["LEVA", "LEVB"], AS_OF)
+    assert matrix["overlap"].to_list() == pytest.approx([1.25, 1.10, 1.10, 1.10])
+    metrics = analytics.concentration(con, "LEVB", AS_OF)
+    assert metrics.top10_weight == pytest.approx(1.10)
+    assert metrics.hhi == pytest.approx(1.21)
+
+
 def test_concentration_known_values() -> None:
     con = make_con(standard_rows())
     metrics = analytics.concentration(con, "XFUND", AS_OF)

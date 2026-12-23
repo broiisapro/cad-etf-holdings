@@ -173,6 +173,16 @@ def test_version_known_exactly_at_the_cutoff_is_excluded() -> None:
     assert frame["weight"].to_list() == pytest.approx([0.5])
 
 
+def test_a_leveraged_position_is_worth_more_than_the_fund() -> None:
+    con = make_con(
+        rows=[holding("LEVA", "ISIN:A", 1.25)],
+        metrics=[metric("LEVA", AS_OF, nav=10.0, shares=100_000.0, aum=1_000_000.0)],
+    )
+    frame = ownership.owners(con, "ISIN:A", AS_OF)
+    assert frame["weight"].to_list() == pytest.approx([1.25])
+    assert frame["value"].to_list() == pytest.approx([1_250_000.0])
+
+
 def test_partial_lists_are_excluded_by_default_and_flagged_when_included() -> None:
     partial_sha = "b" * 64
     partial_daily = holding("DFUND", "ISIN:A", 0.30)
