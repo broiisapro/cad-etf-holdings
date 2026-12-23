@@ -155,8 +155,7 @@ def test_purpose_wrapped_neighbours_are_not_glued_together(tmp_path: Path) -> No
 def test_purpose_position_above_100_percent_is_kept_and_reported(tmp_path: Path) -> None:
     """KILO prints a 101.00% gold position offset by negative other net assets.
 
-    The frozen schema caps weight at 1.0, so the parser clamps the row to 100%
-    and records the printed value in a note; dropping the position would leave
+    The row keeps its printed weight (D107); dropping the position would leave
     only the 0.03% cash line.
     """
     parsed = QpdPdfParser().parse(
@@ -172,9 +171,8 @@ def test_purpose_position_above_100_percent_is_kept_and_reported(tmp_path: Path)
         "Gold Bars",
         "Cash and Cash Equivalents",
     ]
-    assert parsed.frame["weight"].to_list() == pytest.approx([1.0, 0.0003])
-    assert "weight_capped_percent=101" in parsed.notes
-    assert round(float(parsed.frame["weight"].sum()), 4) == 1.0003
+    assert parsed.frame["weight"].to_list() == pytest.approx([1.01, 0.0003])
+    assert not any(note.startswith("weight_capped_percent") for note in parsed.notes)
 
 
 def test_evolve_lookalike_parses(tmp_path: Path) -> None:

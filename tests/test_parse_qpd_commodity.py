@@ -136,6 +136,6 @@ def test_qa_counts_quarterly_bullion_as_physical_commodity_lines(tmp_path: Path)
     assert result.n_included_files == 1
     assert events == [("info", "Gold Bars")]
     assert summary.physical_commodity_lines.rows == 1
-    assert summary.physical_commodity_lines.weight_sum == pytest.approx(1.0)
+    assert summary.physical_commodity_lines.weight_sum == pytest.approx(1.01)
     assert summary.unmatched_rows == 0
-    assert "physical commodity lines: 1 rows, Σ weight 1.0000" in qa.render(summary)
+    assert "physical commodity lines: 1 rows, Σ weight 1.0100" in qa.render(summary)
