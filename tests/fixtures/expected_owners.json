@@ -15,7 +15,8 @@
         "currency": null,
         "source_id": "syn_csv",
         "source_kind": "daily",
-        "partial": false
+        "partial": false,
+        "stale": false
       },
       {
         "fund": "SYNE",
@@ -26,7 +27,8 @@
         "currency": null,
         "source_id": "syn_json",
         "source_kind": "daily",
-        "partial": false
+        "partial": false,
+        "stale": false
       },
       {
         "fund": "SYNB",
@@ -37,7 +39,8 @@
         "currency": null,
         "source_id": "syn_xlsx",
         "source_kind": "daily",
-        "partial": false
+        "partial": false,
+        "stale": false
       }
     ],
     "totals": {
@@ -51,7 +54,8 @@
       "weight": "0.0000",
       "value": "0.00",
       "n_funds_with_value": 0
-    }
+    },
+    "stale_owners": []
   },
   "snapshot_2026_11_03": {
     "query": "NWM",
@@ -69,7 +73,8 @@
         "currency": null,
         "source_id": "syn_json",
         "source_kind": "daily",
-        "partial": false
+        "partial": false,
+        "stale": false
       },
       {
         "fund": "SYNA",
@@ -80,7 +85,8 @@
         "currency": null,
         "source_id": "syn_csv",
         "source_kind": "daily",
-        "partial": false
+        "partial": false,
+        "stale": false
       },
       {
         "fund": "SYNB",
@@ -91,7 +97,8 @@
         "currency": null,
         "source_id": "syn_xlsx",
         "source_kind": "daily",
-        "partial": false
+        "partial": false,
+        "stale": false
       }
     ],
     "totals": {
@@ -105,7 +112,8 @@
       "weight": "0.0000",
       "value": "0.00",
       "n_funds_with_value": 0
-    }
+    },
+    "stale_owners": []
   },
   "history_2026_10_29_2026_11_03": {
     "query": "NWM",
@@ -124,7 +132,8 @@
         "n_partial_funds": 0,
         "partial_weight": "0.0000",
         "partial_value": "0.00",
-        "n_partial_funds_with_value": 0
+        "n_partial_funds_with_value": 0,
+        "stale_funds": []
       },
       {
         "asof": "2026-10-30",
@@ -135,7 +144,8 @@
         "n_partial_funds": 0,
         "partial_weight": "0.0000",
         "partial_value": "0.00",
-        "n_partial_funds_with_value": 0
+        "n_partial_funds_with_value": 0,
+        "stale_funds": []
       },
       {
         "asof": "2026-10-31",
@@ -146,7 +156,8 @@
         "n_partial_funds": 0,
         "partial_weight": "0.0000",
         "partial_value": "0.00",
-        "n_partial_funds_with_value": 0
+        "n_partial_funds_with_value": 0,
+        "stale_funds": []
       },
       {
         "asof": "2026-11-01",
@@ -157,7 +168,8 @@
         "n_partial_funds": 0,
         "partial_weight": "0.0000",
         "partial_value": "0.00",
-        "n_partial_funds_with_value": 0
+        "n_partial_funds_with_value": 0,
+        "stale_funds": []
       },
       {
         "asof": "2026-11-02",
@@ -168,7 +180,8 @@
         "n_partial_funds": 0,
         "partial_weight": "0.0000",
         "partial_value": "0.00",
-        "n_partial_funds_with_value": 0
+        "n_partial_funds_with_value": 0,
+        "stale_funds": []
       },
       {
         "asof": "2026-11-03",
@@ -179,7 +192,8 @@
         "n_partial_funds": 0,
         "partial_weight": "0.0000",
         "partial_value": "0.00",
-        "n_partial_funds_with_value": 0
+        "n_partial_funds_with_value": 0,
+        "stale_funds": []
       }
     ]
   },
@@ -199,7 +213,8 @@
         "currency": null,
         "source_id": "syn_csv",
         "source_kind": "daily",
-        "partial": false
+        "partial": false,
+        "stale": false
       }
     ],
     "totals": {
@@ -213,6 +228,7 @@
       "weight": "0.0000",
       "value": "0.00",
       "n_funds_with_value": 0
-    }
+    },
+    "stale_owners": []
   }
 }

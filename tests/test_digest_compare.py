@@ -200,7 +200,7 @@ def test_new_fund_with_a_single_snapshot_has_no_comparison() -> None:
     assert entry["changes"] == []
 
 
-def test_stale_fund_reports_no_change_data() -> None:
+def test_an_unchanged_stale_fund_is_marked_and_has_no_turnover() -> None:
     rows = [
         holding("TESTA", "ISIN:AA0000000001", 0.60, as_of=date(2026, 10, 20)),
         holding("TESTA", "ISIN:AA0000000002", 0.40, as_of=date(2026, 10, 20)),
@@ -211,8 +211,10 @@ def test_stale_fund_reports_no_change_data() -> None:
 
     assert entry["status"] == "no_change_data"
     assert entry["portfolio_date_start"] == entry["portfolio_date_end"] == "2026-10-20"
-    assert entry["turnover"] == 0.0
+    assert entry["stale"] is True
+    assert entry["turnover"] is None
     assert entry["top10_weight_start"] == entry["top10_weight_end"]
+    assert doc["quality"]["stale_funds"] == [{"ticker": "TESTA", "portfolio_date": "2026-10-20"}]
 
 
 def test_versions_published_after_a_cutoff_never_affect_the_week() -> None:
@@ -353,6 +355,7 @@ def test_funds_are_sorted_by_ticker_and_quality_counts_files() -> None:
         "files_included": 4,
         "files_excluded": 1,
         "funds_without_data": ["TESTZ"],
+        "stale_funds": [],
     }
 
 

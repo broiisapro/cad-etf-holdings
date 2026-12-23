@@ -15,6 +15,9 @@ Streamlit runtime.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+from datetime import date
+
 __all__ = [
     "MISSING",
     "format_amount",
@@ -23,6 +26,7 @@ __all__ = [
     "percent",
     "signed_money",
     "signed_percent",
+    "fund_dates_label",
 ]
 
 MISSING = "-"
@@ -79,6 +83,13 @@ def signed_money(value: float | None) -> str:
         return "0"
     sign = "+" if rounded > 0 else "-"
     return f"{sign}{abs(rounded):,}"
+
+
+def fund_dates_label(funds: Iterable[tuple[str, date | None]]) -> str:
+    """Name funds with their portfolio dates: ``PRPA (2026-10-28), …``."""
+    return ", ".join(
+        f"{fund} ({MISSING if day is None else day.isoformat()})" for fund, day in funds
+    )
 
 
 def _clean(value: float) -> float:

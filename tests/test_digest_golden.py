@@ -117,6 +117,7 @@ def test_golden_content_documents_the_fixture_weeks(
         "files_included": 13,
         "files_excluded": 2,
         "funds_without_data": ["SYNC", "SYND", "SYNF"],
+        "stale_funds": [],
     }
 
     syna = friday["funds"][0]

@@ -46,7 +46,7 @@ def render_site(
 ) -> list[Path]:
     """Render ``digests`` into ``out_dir`` and return the written paths, sorted.
 
-    ``schema_version`` 1 and 2 documents are accepted and may be mixed; a
+    ``schema_version`` 1 to 3 documents are accepted and may be mixed; a
     malformed document raises ``ValueError`` naming the digest and field. ``base_url`` is the
     public root of the site (with or without a trailing slash) and is used for
     canonical links and Atom ids; when omitted, pages use relative links only

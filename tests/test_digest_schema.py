@@ -92,7 +92,7 @@ def test_an_unknown_nested_key_fails(document: dict) -> None:
 
 
 MUTATIONS: list[tuple[str, Mutator, str]] = [
-    ("schema version", lambda doc: doc.update({"schema_version": 3}), "schema_version"),
+    ("schema version", lambda doc: doc.update({"schema_version": 4}), "schema_version"),
     ("schema version type", lambda doc: doc.update({"schema_version": 1.0}), "schema_version"),
     (
         "week_start not a week earlier",
@@ -341,9 +341,19 @@ def test_the_week_must_be_seven_days() -> None:
         validate_digest(doc)
 
 
+def _as_v2(doc: dict) -> dict:
+    """The same week as a version 2 producer would have written it."""
+    old = copy.deepcopy(doc)
+    old["schema_version"] = 2
+    del old["quality"]["stale_funds"]
+    for entry in old["funds"]:
+        del entry["stale"]
+    return old
+
+
 def _as_v1(doc: dict) -> dict:
     """The same week as a version 1 producer would have written it."""
-    old = copy.deepcopy(doc)
+    old = _as_v2(doc)
     old["schema_version"] = 1
     del old["ownership"]
     for entry in old["funds"]:
@@ -362,6 +372,22 @@ def test_a_version_1_document_may_not_carry_version_2_keys(document: dict) -> No
     old = _as_v1(document)
     old["funds"][0]["trend"] = document["funds"][0]["trend"]
     _assert_invalid(old, "funds[0]: unexpected key 'trend'")
+
+
+def test_a_version_2_document_is_still_valid(document: dict) -> None:
+    validate_digest(_as_v2(document))
+
+
+def test_a_version_2_document_may_not_carry_version_3_content(document: dict) -> None:
+    old = _as_v2(document)
+    old["funds"][0]["stale"] = False
+    _assert_invalid(old, "funds[0]: unexpected key 'stale'")
+    old = _as_v2(document)
+    old["quality"]["stale_funds"] = []
+    _assert_invalid(old, "quality: unexpected key 'stale_funds'")
+    old = _as_v2(document)
+    old["funds"][0]["trend"][0].update({"top10_weight": None, "turnover": None})
+    _assert_invalid(old, "funds[0].trend[0].top10_weight")
 
 
 def _row(doc: dict) -> dict:

@@ -7,6 +7,10 @@ and turnover are computed from, so the change in ownership is a change in
 holdings and never a change in coverage: a fund tracked for the first time this
 week does not count as a new owner of everything it holds.
 
+The caller passes current funds only: one whose portfolio is stale at the week
+end is left out of both counts, so it is neither a present owner nor a sudden
+seller of everything it held.
+
 Securities are ranked by the number of funds holding them at the week end, then
 at the week start, then by identifier. Funds are matched on ``security_id``
 only; unmatched rows never count, because they are never merged across funds
@@ -38,7 +42,9 @@ class FundOwnership:
     """One tracked fund's inputs to the ownership count.
 
     ``start_rows`` and ``end_rows`` are the rows of the two snapshots the fund's
-    weekly comparison uses; ``disclosed`` is the fund's D79 decision.
+    weekly comparison uses; for a fund that was stale at the week start both are
+    the week-end rows, because weeks of missed changes are not this week's.
+    ``disclosed`` is the fund's D79 decision.
     """
 
     ticker: str

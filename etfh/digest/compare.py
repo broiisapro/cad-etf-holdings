@@ -17,6 +17,11 @@ Status precedence: a fund whose first comparable snapshot arrived inside the
 week is ``new_in_window``; a fund whose start and end are the same version is
 ``no_change_data`` (nothing new was published); everything else is ``ok``.
 
+Staleness is reported next to the status, not as one: ``stale_start`` and
+``stale_end`` say whether each snapshot was too old to be current at its own
+cutoff (:func:`etfh.analytics.is_stale`). Only daily portfolios are compared, so
+the daily rule always applies.
+
 Thresholds and groupings:
 
 - ``WEIGHT_CHANGE_THRESHOLD`` is the smallest absolute weight move counted as a
@@ -40,6 +45,7 @@ from typing import Any
 import duckdb
 import polars as pl
 
+from etfh.analytics import is_stale
 from etfh.asof import cutoff_utc
 from etfh.digest.schema import (
     STATUS_NEW_IN_WINDOW,
@@ -127,6 +133,8 @@ class WeekComparison:
     top_weight_start: float
     top_weight_end: float
     changes: list[dict[str, Any]]
+    stale_start: bool = False
+    stale_end: bool = False
 
 
 def compare_week(
@@ -187,6 +195,8 @@ def compare_week(
         top_weight_start=top_weight(start.rows, top_n),
         top_weight_end=top_weight(end.rows, top_n),
         changes=changes,
+        stale_start=known_at_week_start and is_stale(start.as_of_date, week_start),
+        stale_end=is_stale(end.as_of_date, week_end),
     )
 
 

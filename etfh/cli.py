@@ -42,7 +42,8 @@ Commands:
   [--json]`` resolves a security by id, MIC-qualified/bare ticker or exact
   normalized name and lists the funds holding it point-in-time, or its daily
   ownership history; quarterly/partial lists are excluded unless requested and
-  are never summed into daily totals.
+  are never summed into daily totals. Funds whose last portfolio is stale are
+  named with its date and never counted.
 - ``backfill-qpd --issuer ISSUER --quarters N --raw DIR [--config DIR]``
   fetches historical quarterly disclosures and reports every fund-quarter as
   fetched, present or missing.
@@ -53,7 +54,7 @@ Commands:
   proposals as global name overrides (D54); ``--reviewer`` is mandatory.
 - ``overlap A B --asof D --db PATH [--json]`` prints pairwise overlap; ``--json``
   prints the same shape as ``tests/fixtures/expected_overlap.json`` with
-  four-decimal weight strings.
+  four-decimal weight strings, plus both portfolio dates and stale flags.
 - ``changes --fund F --from D1 --to D2 --db PATH`` prints recorded changes.
 - ``spotcheck --raw DIR --db PATH [--n 5] [--seed 0] [--issuer NAME]`` prints
   sampled raw values next to normalized weights for the latest file per issuer.
@@ -514,6 +515,16 @@ def overlap(
     )
     if result.partial:
         typer.echo("top holdings only: one side is a quarterly disclosure")
+    typer.echo(
+        f"portfolio dates: {result.fund_a} {_date_or_dash(result.as_of_date_a)}, "
+        f"{result.fund_b} {_date_or_dash(result.as_of_date_b)}"
+    )
+    for fund, as_of_date, stale in (
+        (result.fund_a, result.as_of_date_a, result.stale_a),
+        (result.fund_b, result.as_of_date_b, result.stale_b),
+    ):
+        if stale:
+            typer.echo(f"{_STALE_WARNING}: {fund} (portfolio {_date_or_dash(as_of_date)})")
     typer.echo(f"{result.common.height} common holdings")
     for row in result.common.iter_rows(named=True):
         typer.echo(
@@ -684,7 +695,9 @@ def owners(
     Value is ``weight * AUM`` only when the fund's published AUM for the same
     date is known by then. Quarterly disclosures and ``partial_list`` daily
     files are excluded by default; ``--include-partial`` lists them flagged and
-    keeps them out of the daily totals (D52).
+    keeps them out of the daily totals (D52). A fund whose last portfolio is
+    stale is not a current owner: it is named with its portfolio date and left
+    out of every total.
     """
     if (from_date is None) != (to_date is None):
         typer.echo("error: --from and --to must be given together", err=True)
@@ -739,6 +752,7 @@ def owners(
                 security_id,
                 asof_date,
                 include_partial=include_partial,
+                include_stale=True,
             )
     finally:
         connection.close()
@@ -795,7 +809,8 @@ def trends(
 
     Give exactly one of ``--fund X`` or ``--pair A,B`` with ``--from`` and
     ``--to`` as-of dates. Each row is computed with the as-of rule for that
-    date; partial quarterly lists are flagged and never mixed into turnover.
+    date; partial quarterly lists are flagged and never mixed into turnover. A
+    row whose portfolio is stale on its date is flagged and has no figures.
     """
     if (fund is None) == (pair is None):
         typer.echo("error: give exactly one of --fund or --pair", err=True)
@@ -1103,6 +1118,12 @@ def weekly(
                 f"week ending {end.isoformat()}: {len(document['funds'])} fund(s), "
                 f"{sum(len(fund['changes']) for fund in document['funds'])} change line(s)"
             )
+            if document["quality"]["stale_funds"]:
+                named = ", ".join(
+                    f"{fund['ticker']} ({fund['portfolio_date']})"
+                    for fund in document["quality"]["stale_funds"]
+                )
+                typer.echo(f"  stale, left out of ownership and overlap shifts: {named}")
             documents.append(document)
     finally:
         connection.close()
@@ -2411,6 +2432,14 @@ def _display_number(value: float | None, places: int, *, sign: bool = False) -> 
     return f"{float(value):{flag},.{places}f}"
 
 
+#: Prefix of every line that names a fund whose portfolio is too old to be current.
+_STALE_WARNING = "warning: stale portfolio, not current"
+
+
+def _date_or_dash(value: date | None) -> str:
+    return "-" if value is None else value.isoformat()
+
+
 def _security_display_name(con: duckdb.DuckDBPyConnection, security_id: str) -> str:
     row = con.execute(
         "SELECT security_name FROM holdings WHERE security_id = ? ORDER BY security_name LIMIT 1",
@@ -2427,7 +2456,25 @@ def _owners_snapshot_json(
     include_partial: bool,
     frame: pl.DataFrame,
 ) -> str:
-    rows = [
+    current = frame.filter(~pl.col("stale"))
+    complete = current.filter(~pl.col("partial"))
+    partial = current.filter(pl.col("partial"))
+    payload = {
+        "query": query,
+        "security_id": security_id,
+        "security_name": security_name,
+        "asof": asof.isoformat(),
+        "include_partial": include_partial,
+        "owners": _owner_rows_json(current),
+        "totals": _owner_totals_json(complete),
+        "partial_totals": _owner_totals_json(partial),
+        "stale_owners": _owner_rows_json(frame.filter(pl.col("stale"))),
+    }
+    return json.dumps(payload, indent=2, ensure_ascii=False)
+
+
+def _owner_rows_json(frame: pl.DataFrame) -> list[dict[str, object]]:
+    return [
         {
             "fund": row["fund"],
             "as_of_date": row["as_of_date"].isoformat(),
@@ -2438,22 +2485,10 @@ def _owners_snapshot_json(
             "source_id": row["source_id"],
             "source_kind": row["source_kind"],
             "partial": bool(row["partial"]),
+            "stale": bool(row["stale"]),
         }
         for row in frame.iter_rows(named=True)
     ]
-    complete = frame.filter(~pl.col("partial")) if frame.height else frame
-    partial = frame.filter(pl.col("partial")) if frame.height else frame
-    payload = {
-        "query": query,
-        "security_id": security_id,
-        "security_name": security_name,
-        "asof": asof.isoformat(),
-        "include_partial": include_partial,
-        "owners": rows,
-        "totals": _owner_totals_json(complete),
-        "partial_totals": _owner_totals_json(partial),
-    }
-    return json.dumps(payload, indent=2, ensure_ascii=False)
 
 
 def _owner_totals_json(frame: pl.DataFrame) -> dict[str, object]:
@@ -2476,11 +2511,12 @@ def _print_owners_snapshot(
     include_partial: bool,
     frame: pl.DataFrame,
 ) -> None:
-    complete = frame.filter(~pl.col("partial")) if frame.height else frame
-    partial = frame.filter(pl.col("partial")) if frame.height else frame
+    current = frame.filter(~pl.col("stale"))
+    complete = current.filter(~pl.col("partial"))
+    partial = current.filter(pl.col("partial"))
     typer.echo(f"{security_id}  {security_name}")
     typer.echo(f"owners as of {asof.isoformat()}: {complete.height} fund(s)")
-    for row in frame.iter_rows(named=True):
+    for row in current.iter_rows(named=True):
         tag = "  [partial]" if row["partial"] else ""
         typer.echo(
             f"  {row['fund']}  weight={row['weight']:.4f}  "
@@ -2497,6 +2533,11 @@ def _print_owners_snapshot(
             f"partial lists (not mixed into totals): {partial.height} fund(s), "
             f"weight={_owner_weight_sum(partial):.4f}, "
             f"value={_display_number(_owner_value_sum(partial), 2)}"
+        )
+    for row in frame.filter(pl.col("stale")).iter_rows(named=True):
+        typer.echo(
+            f"{_STALE_WARNING}: {row['fund']} (portfolio {row['as_of_date'].isoformat()}, "
+            f"weight={row['weight']:.4f}), not counted"
         )
 
 
@@ -2533,6 +2574,7 @@ def _ownership_history_json(
             "partial_weight": f"{row['partial_weight']:.4f}",
             "partial_value": _decimal_or_none(row["partial_value"], 2),
             "n_partial_funds_with_value": row["n_partial_funds_with_value"],
+            "stale_funds": row["stale_funds"],
         }
         for row in frame.iter_rows(named=True)
     ]
@@ -2572,11 +2614,13 @@ def _print_ownership_history(
                 f"partial_weight={row['partial_weight']:.4f}  "
                 f"partial_value={_display_number(row['partial_value'], 2)}"
             )
+        if row["stale_funds"]:
+            line += f"  stale, not counted: {', '.join(row['stale_funds'])}"
         typer.echo(line)
 
 
-def _trend_decimal(value: float) -> str:
-    return f"{float(value):.6f}"
+def _trend_tags(row: Mapping[str, object]) -> str:
+    return "".join(f"  [{flag}]" for flag in ("partial", "stale") if row[flag])
 
 
 def _fund_trends_json(fund: str, start: date, end: date, frame: pl.DataFrame) -> str:
@@ -2585,10 +2629,11 @@ def _fund_trends_json(fund: str, start: date, end: date, frame: pl.DataFrame) ->
             "asof": row["asof"].isoformat(),
             "as_of_date": row["as_of_date"].isoformat(),
             "n_holdings": row["n_holdings"],
-            "top10_weight": _trend_decimal(row["top10_weight"]),
-            "hhi": _trend_decimal(row["hhi"]),
+            "top10_weight": _decimal_or_none(row["top10_weight"], 6),
+            "hhi": _decimal_or_none(row["hhi"], 6),
             "turnover": _decimal_or_none(row["turnover"], 6),
             "partial": bool(row["partial"]),
+            "stale": bool(row["stale"]),
         }
         for row in frame.iter_rows(named=True)
     ]
@@ -2607,12 +2652,12 @@ def _print_fund_trends(fund: str, start: date, end: date, frame: pl.DataFrame) -
         f"trends {fund} {start.isoformat()}..{end.isoformat()}: {frame.height} as-of date(s)"
     )
     for row in frame.iter_rows(named=True):
-        turnover = "-" if row["turnover"] is None else f"{row['turnover']:.4f}"
-        tag = "  [partial]" if row["partial"] else ""
+        holdings = "-" if row["n_holdings"] is None else row["n_holdings"]
         typer.echo(
             f"  {row['asof'].isoformat()}  as_of={row['as_of_date'].isoformat()}  "
-            f"holdings={row['n_holdings']}  top10={row['top10_weight']:.4f}  "
-            f"hhi={row['hhi']:.4f}  turnover={turnover}{tag}"
+            f"holdings={holdings}  top10={_display_number(row['top10_weight'], 4)}  "
+            f"hhi={_display_number(row['hhi'], 4)}  "
+            f"turnover={_display_number(row['turnover'], 4)}{_trend_tags(row)}"
         )
 
 
@@ -2622,9 +2667,10 @@ def _pair_trends_json(fund_a: str, fund_b: str, start: date, end: date, frame: p
             "asof": row["asof"].isoformat(),
             "as_of_date_a": row["as_of_date_a"].isoformat(),
             "as_of_date_b": row["as_of_date_b"].isoformat(),
-            "overlap": _trend_decimal(row["overlap"]),
+            "overlap": _decimal_or_none(row["overlap"], 6),
             "n_common": row["n_common"],
             "partial": bool(row["partial"]),
+            "stale": bool(row["stale"]),
         }
         for row in frame.iter_rows(named=True)
     ]
@@ -2647,11 +2693,11 @@ def _print_pair_trends(
         f"{frame.height} as-of date(s)"
     )
     for row in frame.iter_rows(named=True):
-        tag = "  [partial]" if row["partial"] else ""
+        common = "-" if row["n_common"] is None else row["n_common"]
         typer.echo(
             f"  {row['asof'].isoformat()}  "
             f"as_of={row['as_of_date_a'].isoformat()}/{row['as_of_date_b'].isoformat()}  "
-            f"overlap={row['overlap']:.4f}  common={row['n_common']}{tag}"
+            f"overlap={_display_number(row['overlap'], 4)}  common={common}{_trend_tags(row)}"
         )
 
 
@@ -2670,6 +2716,10 @@ def _overlap_json(result: OverlapResult) -> str:
             }
             for row in result.common.iter_rows(named=True)
         ],
+        "as_of_date_a": None if result.as_of_date_a is None else result.as_of_date_a.isoformat(),
+        "as_of_date_b": None if result.as_of_date_b is None else result.as_of_date_b.isoformat(),
+        "stale_a": result.stale_a,
+        "stale_b": result.stale_b,
     }
     return json.dumps(payload, indent=2)
 

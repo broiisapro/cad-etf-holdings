@@ -1,4 +1,4 @@
-"""Schema of the weekly digest document (``schema_version`` 2; v1 still read).
+"""Schema of the weekly digest document (``schema_version`` 3; v1 and v2 still read).
 
 ``validate_digest`` is the single place that decides whether a document may be
 handed to the static-site renderer, the dashboard or the CLI. It checks the
@@ -12,8 +12,15 @@ problem, so a caller can point at the exact field::
 ``schema_version`` 2 adds the top-level ``ownership`` list (the securities held
 by the most tracked funds, with the change in the count of holding funds over
 the week) and one ``trend`` list per fund (up to eight weekly points of top-10
-weight and turnover). Documents that declare ``schema_version`` 1 are still
-validated against the narrower v1 key sets, so older digests remain readable.
+weight and turnover).
+
+``schema_version`` 3 marks portfolios too old to be current: a ``stale`` flag per
+fund, and ``quality.stale_funds`` naming those funds with their portfolio dates.
+A stale fund's ``turnover`` and the values of its stale trend weeks are null, and
+it may not appear in ``overlap_shifts``.
+
+Documents that declare version 1 or 2 are still validated against their own,
+narrower key sets, so older digests remain readable.
 
 The document is JSON-ready: only ``str``, ``int``, ``float``, ``bool``,
 ``None``, ``list`` and ``dict`` values, and every float already rounded to
@@ -46,11 +53,12 @@ __all__ = [
     "validate_digest",
 ]
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
-#: Schema versions ``validate_digest`` accepts: v1 documents are unchanged and
-#: remain valid, v2 adds ``ownership`` and per-fund ``trend``.
-SUPPORTED_SCHEMA_VERSIONS = frozenset({1, SCHEMA_VERSION})
+#: Schema versions ``validate_digest`` accepts: v1 and v2 documents are unchanged
+#: and remain valid, v2 adds ``ownership`` and per-fund ``trend``, v3 adds
+#: ``stale`` and ``quality.stale_funds``.
+SUPPORTED_SCHEMA_VERSIONS = frozenset({1, 2, SCHEMA_VERSION})
 
 #: How many weekly points a fund's ``trend`` series covers at most.
 TREND_WEEKS = 8
@@ -102,6 +110,8 @@ _FUND_KEYS_V1 = frozenset(
     }
 )
 _FUND_KEYS_V2 = _FUND_KEYS_V1 | {"trend"}
+_FUND_KEYS_V3 = _FUND_KEYS_V2 | {"stale"}
+_FUND_KEYS = {1: _FUND_KEYS_V1, 2: _FUND_KEYS_V2, 3: _FUND_KEYS_V3}
 _OWNERSHIP_KEYS = frozenset({"securities"})
 _OWNERSHIP_SECURITY_KEYS = frozenset(
     {
@@ -119,7 +129,9 @@ _CHANGE_KEYS = frozenset(
     {"change_type", "security_id", "security_name", "weight_before", "weight_after", "delta"}
 )
 _OVERLAP_KEYS = frozenset({"fund_a", "fund_b", "overlap_start", "overlap_end", "delta"})
-_QUALITY_KEYS = frozenset({"files_included", "files_excluded", "funds_without_data"})
+_QUALITY_KEYS_V1 = frozenset({"files_included", "files_excluded", "funds_without_data"})
+_QUALITY_KEYS_V3 = _QUALITY_KEYS_V1 | {"stale_funds"}
+_STALE_FUND_KEYS = frozenset({"ticker", "portfolio_date"})
 
 _DATE_PATTERN = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
@@ -134,7 +146,7 @@ def validate_digest(doc: Mapping[str, Any]) -> None:
 
     The check is strict: keys that are not part of the declared version fail as
     loudly as missing ones, so a producer and its consumers cannot drift apart
-    silently. Versions 1 and 2 are accepted; see :data:`SUPPORTED_SCHEMA_VERSIONS`.
+    silently. Versions 1 to 3 are accepted; see :data:`SUPPORTED_SCHEMA_VERSIONS`.
     """
     if not isinstance(doc, Mapping):
         _fail("document", f"expected an object, got {_kind(doc)}")
@@ -146,9 +158,7 @@ def validate_digest(doc: Mapping[str, Any]) -> None:
             "schema_version",
             f"expected one of {sorted(SUPPORTED_SCHEMA_VERSIONS)}, got {version}",
         )
-    _exact_keys(
-        doc, _TOP_LEVEL_KEYS_V2 if version == SCHEMA_VERSION else _TOP_LEVEL_KEYS_V1, "document"
-    )
+    _exact_keys(doc, _TOP_LEVEL_KEYS_V2 if version >= 2 else _TOP_LEVEL_KEYS_V1, "document")
 
     end = _date(doc["week_end"], "week_end")
     start = _date(doc["week_start"], "week_start")
@@ -183,28 +193,40 @@ def validate_digest(doc: Mapping[str, Any]) -> None:
     )
     _check_unique(tickers, "funds", "ticker")
 
-    if version == SCHEMA_VERSION:
-        _ownership(doc["ownership"], public=public, fund_count=len(tickers))
-    _overlap_shifts(doc["overlap_shifts"], set(tickers))
-    _quality(doc["quality"], set(tickers))
+    stale = {
+        entry["ticker"]: entry["portfolio_date_end"]
+        for entry in entries
+        if version >= 3 and entry["stale"]
+    }
+    if version >= 2:
+        _ownership(doc["ownership"], public=public, fund_count=len(tickers) - len(stale))
+    _overlap_shifts(doc["overlap_shifts"], set(tickers), stale=set(stale))
+    _quality(doc["quality"], set(tickers), version=version, stale=stale)
 
 
 def _fund_entry(entry: object, path: str, *, public: bool, version: int, week_end: date) -> str:
     fields = _mapping(entry, path)
-    _exact_keys(fields, _FUND_KEYS_V2 if version == SCHEMA_VERSION else _FUND_KEYS_V1, path)
+    _exact_keys(fields, _FUND_KEYS[version], path)
     ticker = _text(fields["ticker"], f"{path}.ticker")
     _text(fields["issuer"], f"{path}.issuer")
     _text(fields["name"], f"{path}.name")
     disclosed = _boolean(fields["securities_disclosed"], f"{path}.securities_disclosed")
     status = _enum(fields["status"], f"{path}.status", FUND_STATUSES)
     _optional_date(fields["portfolio_date_start"], f"{path}.portfolio_date_start")
-    _optional_date(fields["portfolio_date_end"], f"{path}.portfolio_date_end")
+    date_end = _optional_date(fields["portfolio_date_end"], f"{path}.portfolio_date_end")
+    stale = version >= 3 and _boolean(fields["stale"], f"{path}.stale")
+    if stale and date_end is None:
+        _fail(f"{path}.portfolio_date_end", "a stale fund needs its portfolio date")
 
     counts = _mapping(fields["counts"], f"{path}.counts")
     _exact_keys(counts, _COUNT_KEYS, f"{path}.counts")
     numbers = {key: _integer(counts[key], f"{path}.counts.{key}", minimum=0) for key in _COUNT_KEYS}
 
-    turnover = _number(fields["turnover"], f"{path}.turnover", minimum=0.0)
+    turnover: float | None = None
+    if not stale:
+        turnover = _number(fields["turnover"], f"{path}.turnover", minimum=0.0)
+    elif fields["turnover"] is not None:
+        _fail(f"{path}.turnover", "must be null for a stale fund")
     top_start = _number(fields["top10_weight_start"], f"{path}.top10_weight_start")
     top_end = _number(fields["top10_weight_end"], f"{path}.top10_weight_end")
     flow_sum = fields["flow_estimate_sum"]
@@ -264,7 +286,7 @@ def _fund_entry(entry: object, path: str, *, public: bool, version: int, week_en
             )
 
     if status == STATUS_NO_CHANGE_DATA:
-        if any(numbers.values()) or turnover != 0.0 or changes:
+        if any(numbers.values()) or turnover not in (None, 0.0) or changes:
             _fail(
                 f"{path}.status",
                 "no_change_data requires zero counts, zero turnover and no changes",
@@ -274,13 +296,14 @@ def _fund_entry(entry: object, path: str, *, public: bool, version: int, week_en
                 f"{path}.top10_weight_end",
                 "no_change_data requires the same concentration at both ends",
             )
-    if version == SCHEMA_VERSION:
+    if version >= 2:
         _trend(
             fields["trend"],
             f"{path}.trend",
             week_end=week_end,
-            top10_weight_end=top_end,
+            top10_weight_end=None if stale else top_end,
             turnover=turnover,
+            nullable=version >= 3,
         )
     return ticker
 
@@ -381,15 +404,16 @@ def _trend(
     path: str,
     *,
     week_end: date,
-    top10_weight_end: float,
-    turnover: float,
+    top10_weight_end: float | None,
+    turnover: float | None,
+    nullable: bool,
 ) -> None:
     points = _list(value, path)
     if not 1 <= len(points) <= TREND_WEEKS:
         _fail(path, f"expected 1 to {TREND_WEEKS} weekly points, got {len(points)}")
     previous: date | None = None
-    last_weight = 0.0
-    last_turnover = 0.0
+    last_weight: float | None = None
+    last_turnover: float | None = None
     for index, point in enumerate(points):
         point_path = f"{path}[{index}]"
         fields = _mapping(point, point_path)
@@ -402,6 +426,9 @@ def _trend(
                 f"(seven days after the previous point), got {day.isoformat()}",
             )
         previous = day
+        if nullable and fields["top10_weight"] is None and fields["turnover"] is None:
+            last_weight = last_turnover = None
+            continue
         last_weight = _number(fields["top10_weight"], f"{point_path}.top10_weight")
         last_turnover = _number(fields["turnover"], f"{point_path}.turnover", minimum=0.0)
     if previous != week_end:
@@ -422,7 +449,7 @@ def _trend(
         )
 
 
-def _overlap_shifts(value: object, tickers: set[str]) -> None:
+def _overlap_shifts(value: object, tickers: set[str], *, stale: set[str]) -> None:
     entries = _list(value, "overlap_shifts")
     pairs: list[tuple[str, str]] = []
     shifts: list[float] = []
@@ -437,6 +464,8 @@ def _overlap_shifts(value: object, tickers: set[str]) -> None:
         for role, ticker in (("fund_a", fund_a), ("fund_b", fund_b)):
             if ticker not in tickers:
                 _fail(f"{path}.{role}", f"fund {ticker!r} is not in funds")
+            if ticker in stale:
+                _fail(f"{path}.{role}", f"fund {ticker!r} is stale and must be left out")
         overlap_start = _number(shift["overlap_start"], f"{path}.overlap_start")
         overlap_end = _number(shift["overlap_end"], f"{path}.overlap_end")
         delta = _number(shift["delta"], f"{path}.delta")
@@ -460,9 +489,11 @@ def _overlap_shifts(value: object, tickers: set[str]) -> None:
     )
 
 
-def _quality(value: object, tickers: set[str]) -> None:
+def _quality(
+    value: object, tickers: set[str], *, version: int, stale: Mapping[str, object]
+) -> None:
     quality = _mapping(value, "quality")
-    _exact_keys(quality, _QUALITY_KEYS, "quality")
+    _exact_keys(quality, _QUALITY_KEYS_V3 if version >= 3 else _QUALITY_KEYS_V1, "quality")
     _integer(quality["files_included"], "quality.files_included", minimum=0)
     _integer(quality["files_excluded"], "quality.files_excluded", minimum=0)
     without = _list(quality["funds_without_data"], "quality.funds_without_data")
@@ -482,6 +513,21 @@ def _quality(value: object, tickers: set[str]) -> None:
                 f"quality.funds_without_data[{index}]",
                 f"fund {name!r} also appears in funds",
             )
+    if version < 3:
+        return
+    named: list[tuple[str, object]] = []
+    for index, item in enumerate(_list(quality["stale_funds"], "quality.stale_funds")):
+        path = f"quality.stale_funds[{index}]"
+        fields = _mapping(item, path)
+        _exact_keys(fields, _STALE_FUND_KEYS, path)
+        ticker = _text(fields["ticker"], f"{path}.ticker")
+        _date(fields["portfolio_date"], f"{path}.portfolio_date")
+        named.append((ticker, fields["portfolio_date"]))
+    if named != sorted(stale.items()):
+        _fail(
+            "quality.stale_funds",
+            "must list every fund marked stale with its portfolio_date_end, sorted by ticker",
+        )
 
 
 def _check_order(actual: list[Any], expected: list[Any], path: str, message: str) -> None:

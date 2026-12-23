@@ -34,13 +34,21 @@ import polars as pl
 from polars.datatypes import DataType, DataTypeClass
 
 from etfh.build import connect
-from etfh.dashboard.format import MISSING, format_count, percent, signed_money, signed_percent
+from etfh.dashboard.format import (
+    MISSING,
+    format_count,
+    fund_dates_label,
+    percent,
+    signed_money,
+    signed_percent,
+)
 from etfh.digest import build_digest, default_week_end, validate_digest
 from etfh.registry import Fund, Source, load_funds, load_sources
 
 __all__ = [
     "CHANGE_LABELS",
     "DEFAULT_CONFIG_DIR",
+    "STALE_LABEL",
     "STATUS_LABELS",
     "changes_table",
     "config_dir",
@@ -48,6 +56,7 @@ __all__ = [
     "fund_table",
     "overlap_table",
     "quality_label",
+    "stale_label",
     "undisclosed_funds",
     "week_end",
 ]
@@ -62,6 +71,9 @@ STATUS_LABELS: dict[str, str] = {
 }
 """Week-comparison statuses in the words the static pages use."""
 
+STALE_LABEL = "Stale"
+"""Shown instead of the status when the fund's newest portfolio is stale."""
+
 CHANGE_LABELS: dict[str, str] = {
     "add": "Add",
     "drop": "Drop",
@@ -73,6 +85,7 @@ _FUND_SCHEMA: dict[str, DataTypeClass | DataType] = {
     "Fund": pl.String,
     "Name": pl.String,
     "Status": pl.String,
+    "Portfolio date": pl.String,
     "Adds": pl.String,
     "Drops": pl.String,
     "Weight changes": pl.String,
@@ -153,7 +166,12 @@ def fund_table(document: dict[str, Any]) -> pl.DataFrame:
         {
             "Fund": entry["ticker"],
             "Name": entry["name"],
-            "Status": STATUS_LABELS.get(entry["status"], entry["status"]),
+            "Status": (
+                STALE_LABEL
+                if entry.get("stale")
+                else STATUS_LABELS.get(entry["status"], entry["status"])
+            ),
+            "Portfolio date": entry["portfolio_date_end"] or MISSING,
             "Adds": format_count(entry["counts"]["adds"]),
             "Drops": format_count(entry["counts"]["drops"]),
             "Weight changes": format_count(entry["counts"]["weight_changes"]),
@@ -204,6 +222,14 @@ def undisclosed_funds(document: dict[str, Any]) -> list[str]:
     """Funds whose security lines the policy hides, sorted by ticker."""
     return sorted(
         entry["ticker"] for entry in document["funds"] if not entry["securities_disclosed"]
+    )
+
+
+def stale_label(document: dict[str, Any]) -> str:
+    """The funds left out of cross-fund results as stale, with dates; empty when none."""
+    return fund_dates_label(
+        (fund["ticker"], date.fromisoformat(fund["portfolio_date"]))
+        for fund in document["quality"].get("stale_funds", [])  # absent before v3
     )
 
 

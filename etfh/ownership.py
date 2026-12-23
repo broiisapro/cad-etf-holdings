@@ -21,7 +21,13 @@ Point-in-time rules (D7, D30, D52, D53):
   ``include_partial=True`` returns them flagged with ``partial=True`` and
   ``source_kind``; ``ownership_history`` keeps them in their own
   ``n_partial_funds`` / ``partial_weight`` / ``partial_value`` columns and
-  never adds them to the complete daily totals.
+  never adds them to the complete daily totals;
+- a fund whose selected portfolio is stale on ``asof``
+  (:func:`etfh.analytics.is_stale`) is not a current owner. ``owners`` leaves it
+  out unless ``include_stale=True``, which returns it flagged ``stale=True``;
+  ``ownership_history`` leaves it out of every total and names it in
+  ``stale_funds``. Staleness is judged on each row's own as-of date, so a fund
+  that was current then still counts (D7).
 
 Value is ``weight * AUM`` when the fund's ``fund_metrics`` table carries a
 published ``aum`` for the very same ``as_of_date`` and that metrics version is
@@ -44,6 +50,7 @@ from typing import Any
 import duckdb
 import polars as pl
 
+from etfh.analytics import oldest_current_date
 from etfh.asof import cutoff_utc
 from etfh.secmaster.names import infer_kind, normalize_name
 from etfh.types import FileFormat, SourceKind
@@ -72,6 +79,7 @@ _OWNERS_SCHEMA: dict[str, Any] = {
     "source_id": pl.String,
     "source_kind": pl.String,
     "partial": pl.Boolean,
+    "stale": pl.Boolean,
 }
 
 OWNERS_COLUMNS: tuple[str, ...] = tuple(_OWNERS_SCHEMA)
@@ -86,6 +94,7 @@ _HISTORY_SCHEMA: dict[str, Any] = {
     "partial_weight": pl.Float64,
     "partial_value": pl.Float64,
     "n_partial_funds_with_value": pl.Int64,
+    "stale_funds": pl.List(pl.String),
 }
 
 OWNERSHIP_HISTORY_COLUMNS: tuple[str, ...] = tuple(_HISTORY_SCHEMA)
@@ -153,6 +162,7 @@ _HOLDING_SCHEMA: dict[str, Any] = {
     "source_id": pl.String,
     "source_kind": pl.String,
     "partial": pl.Boolean,
+    "stale": pl.Boolean,
 }
 
 _NON_SECURITY_PREDICATE = (
@@ -282,18 +292,24 @@ def owners(
     asof: date,
     *,
     include_partial: bool = False,
+    include_stale: bool = False,
 ) -> pl.DataFrame:
     """Funds holding ``security_id`` as known on ``asof``.
 
     Returns one row per owning fund with columns ``fund``, ``asof`` (the query
     date), ``as_of_date`` (the selected portfolio date), ``security_id``,
     ``weight`` (fraction, duplicate lines summed), ``aum``, ``value``,
-    ``currency``, ``source_id``, ``source_kind`` (``daily`` or ``quarterly``)
-    and ``partial``. Rows are sorted by weight descending, then fund.
+    ``currency``, ``source_id``, ``source_kind`` (``daily`` or ``quarterly``),
+    ``partial`` and ``stale``. Rows are sorted by weight descending, then fund.
 
     By default only complete/daily selections are returned. With
     ``include_partial=True`` quarterly disclosures and ``partial_list`` daily
     files are also returned, flagged ``partial=True`` in the same frame.
+
+    A fund whose last known portfolio is stale on ``asof`` is left out by
+    default, so counting or summing the rows never treats an old portfolio as
+    current. With ``include_stale=True`` it is returned flagged ``stale=True``,
+    for callers that name it next to the totals.
 
     Raises :class:`SecurityNotFoundError` when ``security_id`` never appears in
     the holdings table; returns an empty owners frame when it exists in the
@@ -304,6 +320,8 @@ def owners(
     selected = _select_versions(versions, asof)
     if not include_partial:
         selected = selected.filter(~pl.col("partial"))
+    if not include_stale:
+        selected = selected.filter(~pl.col("stale"))
     target = _load_target(con, security_id)
     aum = _aum_asof(_load_metrics(con), asof)
     held = _holdings_for_selection(selected, target, aum)
@@ -327,6 +345,7 @@ def ownership_history(
     end: date,
     *,
     include_partial: bool = False,
+    include_stale: bool = False,
 ) -> pl.DataFrame:
     """Daily ownership summary for ``security_id`` over ``[start, end]``.
 
@@ -334,12 +353,17 @@ def ownership_history(
     the as-of rule for that date (a weekend as-of date repeats the latest
     version known by then, never a future one) and has columns ``asof``,
     ``n_funds``, ``total_weight``, ``total_value``, ``n_funds_with_value``,
-    ``n_partial_funds``, ``partial_weight``, ``partial_value`` and
-    ``n_partial_funds_with_value``.
+    ``n_partial_funds``, ``partial_weight``, ``partial_value``,
+    ``n_partial_funds_with_value`` and ``stale_funds``.
 
     ``n_funds``/``total_weight``/``total_value`` never include partial lists.
     With ``include_partial=True`` partial funds are summarised separately in
     the ``partial_*`` columns and are still not mixed into the daily totals.
+
+    ``stale_funds`` names, sorted, the funds whose last known portfolio holds the
+    security but is stale on that date (partial lists only with
+    ``include_partial=True``). They are left out of every count and sum unless
+    ``include_stale=True``.
 
     Raises :class:`SecurityNotFoundError` when ``security_id`` never appears in
     the holdings table and ``ValueError`` when ``start > end``.
@@ -354,16 +378,14 @@ def ownership_history(
     day = start
     while day <= end:
         selected = _select_versions(versions, day)
-        aum = _aum_asof(metrics, day)
-        complete = _holdings_for_selection(selected.filter(~pl.col("partial")), target, aum)
-        partial = (
-            _holdings_for_selection(selected.filter(pl.col("partial")), target, aum)
-            if include_partial
-            else pl.DataFrame(schema=_HOLDING_SCHEMA)
-        )
+        if not include_partial:
+            selected = selected.filter(~pl.col("partial"))
+        held = _holdings_for_selection(selected, target, _aum_asof(metrics, day))
+        counted = held if include_stale else held.filter(~pl.col("stale"))
         row: dict[str, object] = {"asof": day}
-        row.update(_daily_totals(complete))
-        row.update(_partial_totals(partial))
+        row.update(_daily_totals(counted.filter(~pl.col("partial"))))
+        row.update(_partial_totals(counted.filter(pl.col("partial"))))
+        row["stale_funds"] = held.filter(pl.col("stale"))["fund"].sort().to_list()
         rows.append(row)
         day += timedelta(days=1)
     return pl.DataFrame(rows, schema=_HISTORY_SCHEMA)
@@ -424,11 +446,15 @@ def _cutoff_us(asof: date) -> int:
 
 
 def _select_versions(versions: pl.DataFrame, asof: date) -> pl.DataFrame:
-    if versions.is_empty():
-        return versions
-    visible = versions.filter(pl.col("known_us") < _cutoff_us(asof))
-    if visible.is_empty():
-        return visible
+    """The version each fund had known by ``asof``, flagged ``stale`` when too old."""
+    oldest = (
+        pl.when(pl.col("source_kind") == "quarterly")
+        .then(pl.lit(oldest_current_date(asof, quarterly=True)))
+        .otherwise(pl.lit(oldest_current_date(asof)))
+    )
+    visible = versions.filter(pl.col("known_us") < _cutoff_us(asof)).with_columns(
+        (pl.col("as_of_date") < oldest).alias("stale")
+    )
     return visible.sort(
         ["fund_ticker", "priority", "as_of_date", "file_version", "source_id", "raw_file_sha256"],
         descending=[False, False, True, True, False, False],
@@ -497,7 +523,13 @@ def _holdings_for_selection(
     if selected.is_empty() or target.is_empty():
         return pl.DataFrame(schema=_HOLDING_SCHEMA)
     joined = selected.select(
-        "fund_ticker", "as_of_date", "file_version", "source_id", "source_kind", "partial"
+        "fund_ticker",
+        "as_of_date",
+        "file_version",
+        "source_id",
+        "source_kind",
+        "partial",
+        "stale",
     ).join(
         target.select("fund_ticker", "as_of_date", "file_version", "source_id", "weight"),
         on=["fund_ticker", "as_of_date", "file_version", "source_id"],
@@ -519,6 +551,7 @@ def _holdings_for_selection(
         "source_id",
         "source_kind",
         "partial",
+        "stale",
     )
 
 
