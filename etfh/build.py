@@ -28,7 +28,8 @@ usual rule.
 Two funds can store the same bytes, because some issuers publish one disclosure
 for several unit classes. A parsed frame carries the ticker of the fund it was
 read for, so parsed files and parse failures are kept per source, fund and
-SHA-256, never per SHA-256 alone.
+SHA-256, never per SHA-256 alone. As a check on that, a file whose rows are
+missing or carry another fund's ticker is excluded with a ``fund_rows`` error.
 
 The build also writes an additive ``sources`` table (``source_id``, ``issuer``,
 ``kind``, ``format``) from the config it loaded, which analytics uses for the
@@ -119,12 +120,11 @@ from etfh.secmaster.names import name_proposals, reference_names
 from etfh.secmaster.reports import fuzzy_proposals, unmatched_report
 from etfh.storage import RawStore
 from etfh.types import FileFormat, ParsedFile, Parser, RawFile, SourceKind
-from etfh.validate import ValidationConfig, is_excluded, validate_file
+from etfh.validate import QaFinding, ValidationConfig, is_excluded, validate_file
 
 if TYPE_CHECKING:
     from etfh.secmaster.openfigi import FigiLookup
     from etfh.secmaster.resolve import SecurityMaster
-    from etfh.validate import QaFinding
 
 __all__ = ["CHANGE_THRESHOLD", "NAME_PROPOSAL_COLUMNS", "BuildResult", "build", "connect"]
 
@@ -608,6 +608,9 @@ def build(
             fund_asset_class=candidate.fund.asset_class,
             config=validation_config,
         )
+        fund_rows = _fund_rows_finding(assigned, version.fund_ticker)
+        if fund_rows is not None:
+            findings = [*findings, fund_rows]
         excluded = is_excluded(findings)
         file_version_rows.append(
             {
@@ -741,6 +744,21 @@ def _prefetch_figi(security_master: SecurityMaster, records: Iterable[_Record]) 
 
 def _file_key(raw: RawFile) -> _FileKey:
     return (raw.source_id, raw.fund_ticker, raw.sha256)
+
+
+def _fund_rows_finding(frame: pl.DataFrame, fund_ticker: str) -> QaFinding | None:
+    """An error unless the file has rows and all of them belong to its fund."""
+    if frame.is_empty():
+        return QaFinding("fund_rows", "error", "no holdings rows")
+    foreign = frame.filter(pl.col("fund_ticker").ne_missing(fund_ticker))
+    if foreign.is_empty():
+        return None
+    tickers = ", ".join(sorted(str(value) for value in foreign["fund_ticker"].unique().to_list()))
+    return QaFinding(
+        "fund_rows",
+        "error",
+        f"{foreign.height} of {frame.height} row(s) belong to another fund: {tickers}",
+    )
 
 
 def _fallback_as_of(raw: RawFile) -> date:

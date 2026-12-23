@@ -12,8 +12,10 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
+import polars as pl
 import pytest
 
+import etfh.build as build_module
 from etfh import qa
 from etfh.build import BuildResult, build
 from etfh.spotcheck import spotcheck
@@ -158,6 +160,59 @@ def test_a_shared_metrics_file_gives_each_fund_its_own_rows(
         ("SYNA", "SYNA"),
         (METRICS_FUND, METRICS_FUND),
     ]
+
+
+class _RewritingParser:
+    """Delegates to the real parser, then changes the frame it returned."""
+
+    def __init__(self, parser: Any, change: Any) -> None:
+        self._parser = parser
+        self._change = change
+
+    def parse(self, raw: RawFile) -> ParsedFile:
+        parsed = self._parser.parse(raw)
+        return ParsedFile(
+            raw=parsed.raw,
+            as_of_date=parsed.as_of_date,
+            published_at=parsed.published_at,
+            frame=self._change(parsed.frame),
+            notes=list(parsed.notes),
+        )
+
+
+@pytest.mark.parametrize(
+    ("change", "detail"),
+    [
+        (
+            lambda frame: frame.with_columns(pl.lit("SYNA").alias("fund_ticker")),
+            "25 of 25 row(s) belong to another fund: SYNA",
+        ),
+        (lambda frame: frame.clear(), "no holdings rows"),
+    ],
+    ids=["another-fund", "no-rows"],
+)
+def test_build_excludes_a_file_without_rows_of_its_own_fund(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: Any, detail: str
+) -> None:
+    real_find_parser = build_module.find_parser
+    monkeypatch.setattr(
+        build_module,
+        "find_parser",
+        lambda raw, source: _RewritingParser(real_find_parser(raw, source), change),
+    )
+    _store(tmp_path / "raw", "SYNC", _CSV.read_bytes())
+    result = build(
+        tmp_path / "raw",
+        tmp_path / "out",
+        config_dir=CONFIG_DIR,
+        security_master=FakeSecurityMaster(),
+        validator=lambda *_args, **_kwargs: [],
+    )
+    assert (result.n_included_files, result.n_holdings) == (0, 0)
+    assert _query(
+        tmp_path / "out",
+        'SELECT fund_ticker, "check", severity, detail, excluded FROM qa_events',
+    ) == [("SYNC", "fund_rows", "error", detail, True)]
 
 
 def test_spotcheck_reads_the_target_funds_own_copy(tmp_path: Path) -> None:
