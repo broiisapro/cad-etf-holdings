@@ -18,11 +18,19 @@ from etfh import qa
 from etfh.build import BuildResult, build
 from etfh.spotcheck import spotcheck
 from etfh.storage import RawStore
-from etfh.types import RawFile
+from etfh.types import ParsedFile, RawFile
+from etfh.validate import QaFinding
 from tests._build_helpers import (
     CONFIG_DIR,
+    METRICS_FUND,
+    METRICS_SOURCE_ID,
     RAW_ROOT,
+    FakeMetricsParser,
     FakeSecurityMaster,
+    build_metrics_db,
+    make_metrics_config,
+    metrics_payload,
+    write_metrics_raw,
 )
 
 _CSV = RAW_ROOT / "synthetic" / "SYNA" / "2026-10-29" / "20261029T220000Z.csv"
@@ -109,6 +117,47 @@ def test_one_unparseable_file_is_reported_for_both_funds(tmp_path: Path) -> None
         ("SYNC", 1),
     ]
     assert qa.exit_code(summary) == 0
+
+
+def test_a_shared_metrics_file_gives_each_fund_its_own_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    content = metrics_payload([(_AS_OF, 25.0, 1_000_000.0, 25_000_000.0)])
+    for fund in (METRICS_FUND, "SYNA"):
+        write_metrics_raw(
+            tmp_path / "raw",
+            content,
+            fetched_at=datetime(2026, 10, 29, 22, tzinfo=UTC),
+            fund_ticker=fund,
+            as_of_hint=_AS_OF,
+        )
+
+    def warn(parsed: ParsedFile, **_kwargs: Any) -> list[QaFinding]:
+        return [QaFinding("aum_consistency", "warning", parsed.frame["fund_ticker"][0])]
+
+    build_metrics_db(
+        tmp_path / "out",
+        raw_root=tmp_path / "raw",
+        config_dir=make_metrics_config(tmp_path),
+        metrics_parsers=[FakeMetricsParser()],
+        metrics_validator=warn,
+        monkeypatch=monkeypatch,
+    )
+    expected = [("SYNA",), (METRICS_FUND,)]
+    out_dir = tmp_path / "out"
+    assert _query(out_dir, "SELECT fund_ticker FROM fund_metrics ORDER BY 1") == expected
+    assert (
+        _query(
+            out_dir,
+            f"SELECT fund_ticker FROM file_versions WHERE source_id = '{METRICS_SOURCE_ID}' "
+            "ORDER BY 1",
+        )
+        == expected
+    )
+    assert _query(out_dir, "SELECT fund_ticker, detail FROM qa_events ORDER BY 1") == [
+        ("SYNA", "SYNA"),
+        (METRICS_FUND, METRICS_FUND),
+    ]
 
 
 def test_spotcheck_reads_the_target_funds_own_copy(tmp_path: Path) -> None:

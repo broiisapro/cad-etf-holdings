@@ -359,13 +359,13 @@ class _MetricsRecord:
 class _MetricsCache:
     """Parsed metrics files and their findings, shared across duplicate fetches.
 
-    Files with the same SHA-256 are parsed and validated once per metrics
-    parser, so a raw file stored twice cannot produce duplicate findings.
+    One fund's copies of the same bytes are parsed and validated once per
+    metrics parser, so a raw file stored twice cannot produce duplicate findings.
     """
 
-    parsed: dict[tuple[str, int], ParsedFile] = field(default_factory=dict)
-    parse_errors: dict[tuple[str, int], str] = field(default_factory=dict)
-    findings: dict[tuple[str, str], list[QaFinding]] = field(default_factory=dict)
+    parsed: dict[tuple[_FileKey, int], ParsedFile] = field(default_factory=dict)
+    parse_errors: dict[tuple[_FileKey, int], str] = field(default_factory=dict)
+    findings: dict[tuple[_FileKey, str], list[QaFinding]] = field(default_factory=dict)
 
 
 def build(
@@ -813,8 +813,9 @@ def _collect_metrics(
     """
     records: list[_MetricsRecord] = []
     events: list[dict[str, Any]] = []
+    file_key = _file_key(raw)
     for index, parser in enumerate(metrics_parsers):
-        cache_key = (raw.sha256, index)
+        cache_key = (file_key, index)
         if cache_key not in cache.parsed and cache_key not in cache.parse_errors:
             try:
                 parsed_metrics = parser.parse(raw)
@@ -877,7 +878,7 @@ def _collect_metrics(
                 )
                 continue
             subset = parsed.frame.filter(pl.col("source_id") == source_id)
-            findings = cache.findings.get((raw.sha256, source_id))
+            findings = cache.findings.get((file_key, source_id))
             if findings is None:
                 findings = validator(
                     ParsedFile(
@@ -890,7 +891,7 @@ def _collect_metrics(
                     source=metrics_source,
                     config=config,
                 )
-                cache.findings[(raw.sha256, source_id)] = findings
+                cache.findings[(file_key, source_id)] = findings
                 excluded_file = is_excluded(findings)
                 for finding in findings:
                     events.append(
