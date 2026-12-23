@@ -50,6 +50,10 @@ Rules the report and exit code encode:
 - every errored holdings file is listed; a file that is errored but not
   excluded (or has no ``file_versions`` row at all) is additionally reported
   under ``inconsistent:`` and keeps exit code 1;
+- an included holdings file version without holdings rows of its own, or
+  holdings rows that match no included file version of their fund, is reported
+  under ``inconsistent:`` the same way: rows were lost or written under another
+  fund;
 - every errored metrics input is listed under ``fund metrics``; one that is
   included, has no metrics version, or disagrees with its versions is reported
   as inconsistent there and keeps exit code 1;
@@ -65,7 +69,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from statistics import median
 from typing import Any
 
@@ -160,7 +164,7 @@ class ExcludedFile:
 
 @dataclass(frozen=True, slots=True)
 class InconsistentFile:
-    """An errored raw file that is not excluded and reported."""
+    """An errored file that is not excluded, or one whose holdings rows do not match."""
 
     fund_ticker: str
     as_of_date: date | None
@@ -635,6 +639,47 @@ def _input_key(sha: object, source_id: object, fund_ticker: object) -> _InputKey
     return (str(sha), str(source_id), str(fund_ticker))
 
 
+def _row_mismatches(
+    con: duckdb.DuckDBPyConnection,
+    metrics_sources: set[str],
+    findings: Mapping[_InputKey, list[tuple[str, str, str]]],
+    cutoff: datetime | None,
+) -> list[InconsistentFile]:
+    """Included holdings versions without rows, and rows without such a version.
+
+    Both sides are compared on the full version key, so rows written under
+    another fund show up as well as the version they are missing from.
+    """
+    keys = "raw_file_sha256, source_id, fund_ticker, as_of_date, file_version"
+    known = "known_at < ?" if cutoff is not None else "TRUE"
+    params: list[object] = [cutoff] if cutoff is not None else []
+    with_rows = set(
+        con.execute(f"SELECT DISTINCT {keys} FROM holdings WHERE {known}", params).fetchall()
+    )
+    included = {
+        row
+        for row in con.execute(
+            f"SELECT {keys} FROM file_versions WHERE status = 'included' AND {known}", params
+        ).fetchall()
+        if str(row[1]) not in metrics_sources
+    }
+    mismatches = [(row, "included but has no holdings rows") for row in included - with_rows]
+    mismatches += [
+        (row, "holdings rows without an included file version") for row in with_rows - included
+    ]
+    return [
+        InconsistentFile(
+            fund_ticker=str(fund_ticker),
+            as_of_date=as_of_date,
+            source_id=str(source_id),
+            sha256=str(sha),
+            reason=reason,
+            findings=tuple(sorted(findings.get(_input_key(sha, source_id, fund_ticker), []))),
+        )
+        for (sha, source_id, fund_ticker, as_of_date, _version), reason in mismatches
+    ]
+
+
 def _share_rows(frame: pl.DataFrame) -> list[UnmatchedShare]:
     return [
         UnmatchedShare(
@@ -849,12 +894,17 @@ def summarize(
                     findings=findings,
                 )
             )
+    try:
+        inconsistent_files.extend(_row_mismatches(con, metrics_sources, holdings_findings, cutoff))
+    except duckdb.Error:
+        return _missing_tables()
     inconsistent_files.sort(
         key=lambda entry: (
             entry.fund_ticker,
             entry.as_of_date or date.min,
             entry.source_id,
             entry.sha256,
+            entry.reason,
         )
     )
 
