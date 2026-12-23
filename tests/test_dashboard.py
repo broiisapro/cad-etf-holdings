@@ -144,6 +144,17 @@ def test_heatmap_chart_layers_three_funds() -> None:
     assert marks == ["rect", "text"]
 
 
+def test_heatmap_color_is_clamped_for_leveraged_overlaps() -> None:
+    matrix = pl.DataFrame({"fund_a": ["LEVA"], "fund_b": ["LEVB"], "overlap": [1.25]})
+    with _app_module() as module:
+        spec = module.heatmap_chart(matrix).to_dict()
+    scale = spec["layer"][0]["encoding"]["color"]["scale"]
+    assert scale["domain"] == [0.0, 1.0]
+    assert scale["clamp"] is True
+    values = spec["datasets"][spec["data"]["name"]]
+    assert values[0]["overlap"] == 1.25
+
+
 def test_breakdown_chart_sorts_by_weight() -> None:
     with _app_module() as module:
         data = module.analytics.breakdown(None, "SYNA", AS_OF, "sector")
