@@ -314,7 +314,7 @@ def test_backfill_evolve_history_from_the_product_page(
         calls.append(request.url.path)
         if request.url.path == "/robots.txt":
             return httpx.Response(200, text="User-agent: *\nAllow: /")
-        if request.url.path == "/product/CYBX/":
+        if request.url.path == "/product/cybx/":
             return httpx.Response(200, text=page)
         if str(request.url) in pdfs:
             return httpx.Response(
@@ -349,7 +349,7 @@ def test_backfill_evolve_history_from_the_product_page(
     assert by_quarter[date(2026, 3, 31)].status == "fetched"
     assert by_quarter[date(2025, 12, 31)].status == "missing"
     assert "not published" in by_quarter[date(2025, 12, 31)].detail
-    assert calls.count("/product/CYBX/") == 1
+    assert calls.count("/product/cybx/") == 1
     assert [path for path in calls if path.endswith(".pdf")] == [
         "/wp-content/uploads/2025/10/CYBX-EN-QPDSeptember2025.pdf",
         "/wp-content/uploads/2026/05/CYBX-EN-QPDMarch2026.pdf",
