@@ -15,11 +15,12 @@ rounding allowance is measurement error, so the two are added; the result is
 capped at :data:`TOLERANCE_CAP` (0.02) so a damaged file can never hide behind
 a large row count. Any file whose weights sum above ``1 + tolerance`` is an
 error regardless of source kind or ``partial_list`` (``weight_sum_over_one``).
-One exception (D80a): a *daily* file whose parser recorded ``partial_list``
-with documented evidence may sum up to :data:`PARTIAL_WEIGHT_LIMIT` (1.10); it
-stays included with its published weights unchanged and an ``info``
-``partial_weight_exemption`` finding names the exemption. Above that limit it
-remains excluded.
+One exception (D80a, D107): a file whose parser recorded ``partial_list`` with
+documented evidence, daily or quarterly, may sum up to
+:data:`PARTIAL_WEIGHT_LIMIT` (1.10); it stays included with its published
+weights unchanged and an ``info`` ``partial_weight_exemption`` finding names
+the exemption. Above that limit it remains excluded. The exemption covers this
+check only: a quarterly file must still tie to the total its document states.
 
 Balancing lines such as "Other Assets less Liabilities" are not securities
 (D80c): :func:`is_balancing_line` recognises a small documented list
@@ -75,7 +76,7 @@ Severity = Literal["error", "warning", "info"]
 #: Ceiling for the rounding-aware weight-sum tolerance (D56).
 TOLERANCE_CAP = 0.02
 
-#: Largest weight sum a daily partial list may publish (D80a). Above it the
+#: Largest weight sum a partial list may publish (D80a, D107). Above it the
 #: file stays excluded: the source's own weights no longer reconcile.
 PARTIAL_WEIGHT_LIMIT = 1.10
 
@@ -356,16 +357,17 @@ def _check_weight_sum_over_one(
     fund_asset_class: AssetClass,
     config: ValidationConfig,
 ) -> list[QaFinding]:
-    """No file may sum above ``1 + tolerance``, partial or quarterly (D56).
+    """No file may sum above ``1 + tolerance``, except a partial list (D56).
 
     Quarterly disclosures are top-holdings lists and normally sum well below
     1.0, so this check is what catches a parser that mixes units or includes
     non-holding rows (for example a disclosure whose weights summed to 3.07).
 
-    A daily file whose parser recorded ``partial_list`` with documented
-    evidence is exempt up to :data:`PARTIAL_WEIGHT_LIMIT` (D80a): it stays
-    included, keeps its published weights and gets an ``info`` finding naming
-    the exemption. Above that limit, or without the note, it is an error.
+    A file whose parser recorded ``partial_list`` with documented evidence is
+    exempt up to :data:`PARTIAL_WEIGHT_LIMIT`, daily (D80a) or quarterly
+    (D107): it stays included, keeps its published weights and gets an ``info``
+    finding naming the exemption. Above that limit, or without the note, it is
+    an error.
     """
     if _weight_dtype(parsed.frame) is None:
         return []
@@ -374,14 +376,15 @@ def _check_weight_sum_over_one(
     limit = 1.0 + tolerance
     if total <= limit:
         return []
-    partial = not _is_quarterly(source) and _note_value(parsed.notes, "partial_list") == "true"
+    partial = _note_value(parsed.notes, "partial_list") == "true"
+    rule = "D107" if _is_quarterly(source) else "D80a"
     if partial and total <= PARTIAL_WEIGHT_LIMIT:
         return [
             QaFinding(
                 "partial_weight_exemption",
                 "info",
                 f"sum={total:.4f} is at or below the {PARTIAL_WEIGHT_LIMIT:g} partial-list "
-                f"limit; partial_list=true: exempt from weight_sum_over_one (D80a) "
+                f"limit; partial_list=true: exempt from weight_sum_over_one ({rule}) "
                 f"({_tolerance_detail(parsed, asset_class=fund_asset_class, tolerance=tolerance)})",
             )
         ]
@@ -392,7 +395,7 @@ def _check_weight_sum_over_one(
             f"sum={total:.4f} exceeds 1+tolerance={limit:.4f} "
             f"({_tolerance_detail(parsed, asset_class=fund_asset_class, tolerance=tolerance)})"
             + (
-                f"; partial_list=true but above the {PARTIAL_WEIGHT_LIMIT:g} limit (D80a)"
+                f"; partial_list=true but above the {PARTIAL_WEIGHT_LIMIT:g} limit ({rule})"
                 if partial
                 else ""
             ),
