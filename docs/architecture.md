@@ -367,11 +367,6 @@ leave it out.
   files, never as holdings. Price responses (`SourceKind.prices`) are diverted before the
   holdings path and get no `file_versions` row at all — they are a price cache, not a
   holdings source.
-- **Known defect.** The build parses each distinct file content once, keyed by SHA-256
-  alone. Funds that store identical bytes (a Global X fund and its other unit classes share
-  one PDF) therefore all get the first fund's rows under the first fund's ticker: it is
-  counted once per class, the others have a `file_versions` row and no holdings, and QA
-  does not report it.
 - Command state lives in `<raw>/../.etfh/`, outside the store that is synced file-for-file:
   `price_budget.json`, `quarterly_checks.json` (the only one committed to the data
   repository) and `pages/`, the day's saved Evolve pages.

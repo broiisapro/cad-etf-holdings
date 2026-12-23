@@ -157,7 +157,6 @@ Collectors write a hashed raw store; parsers, validation and the security master
 
 ## Limitations
 
-- **Unit classes that share one PDF are wrong in built tables.** When two funds store identical bytes (for example `BCCC` and `BCCC.U`), all rows go to the first: it is counted twice or more and the others have no holdings. `etfh qa` does not report it. On 2026-12-23 this emptied 2 classes in the live store and 31 in a larger test build.
 - **Quarterly disclosures are top holdings only**, flagged `partial`. Coverage of the newly added quarterly funds is still filling in, and many Global X lists hold mainly another ETF with no printed identifier, so it stays unmatched.
 - **A stale daily portfolio still beats a newer quarterly list** for the same fund.
 - **Matching is conservative.** Evolve's daily files are almost entirely unmatched without `--openfigi`.
