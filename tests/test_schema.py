@@ -15,6 +15,7 @@ from etfh.schema import (
     DDL_HOLDINGS,
     DDL_HOLDINGS_CHANGES,
     DDL_QA_EVENTS,
+    WEIGHT_BOUND,
     FileVersion,
     FundMetrics,
     Holdings,
@@ -98,11 +99,16 @@ class TestParsedHoldings:
         with pytest.raises(pa.errors.SchemaError):
             ParsedHoldings.validate(frame)
 
-    @pytest.mark.parametrize("bad_weight", [float("nan"), float("inf"), -1.5, 1.5])
+    @pytest.mark.parametrize("bad_weight", [float("nan"), float("inf"), -3.01, 3.01])
     def test_non_finite_or_out_of_range_weight_fails(self, bad_weight: float) -> None:
         frame = _parsed_frame(weight=[bad_weight])
         with pytest.raises(pa.errors.SchemaError):
             ParsedHoldings.validate(frame)
+
+    @pytest.mark.parametrize("weight", [-WEIGHT_BOUND, -1.25, 1.2671, WEIGHT_BOUND])
+    def test_leveraged_weight_passes(self, weight: float) -> None:
+        """A leveraged fund's single position is above 100 % of NAV (D107)."""
+        assert ParsedHoldings.validate(_parsed_frame(weight=[weight])).height == 1
 
     def test_null_weight_fails(self) -> None:
         frame = _parsed_frame(weight=pl.Series([None], dtype=pl.Float64))
@@ -318,6 +324,23 @@ class TestOtherModels:
             }
         )
         assert HoldingsChange.validate(frame).height == 1
+
+    def test_holdings_change_takes_the_same_weights_as_holdings(self) -> None:
+        frame = pl.DataFrame(
+            {
+                "fund_ticker": ["SYNA"],
+                "from_as_of": pl.Series([date(2026, 10, 29)], dtype=pl.Date),
+                "to_as_of": pl.Series([date(2026, 10, 30)], dtype=pl.Date),
+                "security_id": ["ISIN:CA600000AA15"],
+                "change_type": ["weight_change"],
+                "weight_before": [-0.25],
+                "weight_after": [1.25],
+                "delta": [1.5],
+            }
+        )
+        assert HoldingsChange.validate(frame).height == 1
+        with pytest.raises(pa.errors.SchemaError):
+            HoldingsChange.validate(frame.with_columns(pl.lit(3.01).alias("weight_after")))
 
 
 def _ddl_columns(ddl: str) -> list[str]:

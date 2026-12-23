@@ -30,7 +30,14 @@ __all__ = [
     "ParsedFundMetrics",
     "ParsedHoldings",
     "QaEvent",
+    "WEIGHT_BOUND",
 ]
+
+#: Largest absolute weight of one position, as a fraction of net asset value
+#: (D107). A leveraged fund holds a single position above 100 % of its NAV. The
+#: bound only rejects impossible values; the weight-sum and stated-total checks
+#: in ``etfh.validate`` decide whether a file is right.
+WEIGHT_BOUND = 3.0
 
 _HEX64_PATTERN = r"^[0-9a-f]{64}$"
 _MIC_PATTERN = r"^[A-Z0-9]{4}$"
@@ -46,8 +53,10 @@ class ParsedHoldings(pa.DataFrameModel):
     ``cusip`` column), because validation is strict.
 
     Per D45 (correction to D6): ``shares`` and ``market_value`` are nullable
-    and accept any sign, and ``weight`` is constrained to ``[-1, 1]`` so short,
-    liability and derivative lines are representable.
+    and accept any sign, and ``weight`` may be negative so short, liability and
+    derivative lines are representable. Per D107 a weight lies within
+    ``[-3, 3]`` (:data:`WEIGHT_BOUND`), so a leveraged fund's position above
+    100 % of net asset value keeps its real weight.
     """
 
     fund_ticker: str = pa.Field(str_length={"min_value": 1})
@@ -61,7 +70,7 @@ class ParsedHoldings(pa.DataFrameModel):
     sector: str
     country: str
     currency: str | None = pa.Field(nullable=True)
-    weight: float = pa.Field(ge=-1.0, le=1.0)
+    weight: float = pa.Field(ge=-WEIGHT_BOUND, le=WEIGHT_BOUND)
     shares: float | None = pa.Field(nullable=True)
     market_value: float | None = pa.Field(nullable=True)
     source_id: str = pa.Field(str_length={"min_value": 1})
@@ -85,7 +94,7 @@ class Holdings(pa.DataFrameModel):
     sector: str
     country: str
     currency: str | None = pa.Field(nullable=True)
-    weight: float = pa.Field(ge=-1.0, le=1.0)
+    weight: float = pa.Field(ge=-WEIGHT_BOUND, le=WEIGHT_BOUND)
     shares: float | None = pa.Field(nullable=True)
     market_value: float | None = pa.Field(nullable=True)
     source_id: str = pa.Field(str_length={"min_value": 1})
@@ -126,8 +135,8 @@ class HoldingsChange(pa.DataFrameModel):
     to_as_of: pl.Date
     security_id: str | None = pa.Field(nullable=True)
     change_type: str = pa.Field(isin=["add", "drop", "weight_change"])
-    weight_before: float | None = pa.Field(nullable=True, ge=0.0, le=1.0)
-    weight_after: float | None = pa.Field(nullable=True, ge=0.0, le=1.0)
+    weight_before: float | None = pa.Field(nullable=True, ge=-WEIGHT_BOUND, le=WEIGHT_BOUND)
+    weight_after: float | None = pa.Field(nullable=True, ge=-WEIGHT_BOUND, le=WEIGHT_BOUND)
     delta: float | None = pa.Field(nullable=True)
 
 
