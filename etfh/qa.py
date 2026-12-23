@@ -42,10 +42,11 @@ D77/D79) and :func:`render_json` the same numbers for machines.
 
 Rules the report and exit code encode:
 
-- a *file* is one stored raw input per source (SHA-256 + source id), so a
-  metrics history that yields many dated versions still counts once; the
-  top-line totals cover holdings inputs, and fund metrics are counted in their
-  own section;
+- a *file* is one fund's stored raw input per source (SHA-256 + source id +
+  fund), so a metrics history that yields many dated versions still counts
+  once, while two funds that store the same bytes are two files, each with its
+  own findings; the top-line totals cover holdings inputs, and fund metrics are
+  counted in their own section;
 - every errored holdings file is listed; a file that is errored but not
   excluded (or has no ``file_versions`` row at all) is additionally reported
   under ``inconsistent:`` and keeps exit code 1;
@@ -141,6 +142,10 @@ _SHARE_SCHEMA: dict[str, DataTypeClass | DataType] = {
     "total_weight": pl.Float64,
     "share": pl.Float64,
 }
+
+
+#: One fund's stored input: SHA-256, source id and fund ticker.
+_InputKey = tuple[str, str, str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -622,9 +627,12 @@ def _metrics_universe(
     return funds, tuple(sorted(latest.items()))
 
 
-def _input_key(sha: object, source_id: object) -> tuple[str, str]:
-    """The (SHA-256, source) input a ``file_versions`` or ``qa_events`` row belongs to."""
-    return (str(sha), str(source_id))
+def _input_key(sha: object, source_id: object, fund_ticker: object) -> _InputKey:
+    """The input a ``file_versions`` or ``qa_events`` row belongs to.
+
+    The fund is part of it: funds that store the same bytes are separate inputs.
+    """
+    return (str(sha), str(source_id), str(fund_ticker))
 
 
 def _share_rows(frame: pl.DataFrame) -> list[UnmatchedShare]:
@@ -661,10 +669,10 @@ def summarize(
 
     ``max_unmatched_share``, when set, flags included ``daily_holdings`` inputs
     whose unmatched weight share exceeds it; :func:`exit_code` then returns 3.
-    A *file* is one stored raw input per source (SHA-256 + source id): a
-    republished file is a new input, while a metrics history that yields many
-    dated versions is still one. The top-line counts cover holdings inputs only;
-    fund-metrics inputs have their own section (D66).
+    A *file* is one fund's stored raw input per source (SHA-256 + source id +
+    fund): a republished file is a new input, while a metrics history that
+    yields many dated versions is still one. The top-line counts cover holdings
+    inputs only; fund-metrics inputs have their own section (D66).
 
     With ``asof``, every section uses only versions whose ``known_at`` is before
     ``cutoff_utc(asof)`` (D7/D30): file counts, findings, excluded/inconsistent
@@ -692,7 +700,20 @@ def summarize(
 
     if cutoff is not None:
         known_shas = {str(row[0]) for row in file_rows}
-        event_rows = [row for row in event_rows if str(row[0]) in known_shas]
+        # Another fund can store the same bytes later: its findings are not
+        # known yet, although the hash is.
+        known_files = {(str(row[0]), str(row[2])) for row in file_rows}
+        later_files = {
+            (str(sha), str(fund_ticker))
+            for sha, fund_ticker in con.execute(
+                "SELECT DISTINCT raw_file_sha256, fund_ticker FROM file_versions"
+            ).fetchall()
+        } - known_files
+        event_rows = [
+            row
+            for row in event_rows
+            if str(row[0]) in known_shas and (str(row[0]), str(row[2])) not in later_files
+        ]
 
     metadata = _source_metadata(con)
     metrics_sources = _metrics_source_ids(con, metadata)
@@ -707,16 +728,14 @@ def summarize(
     # Sort before grouping: the report must not depend on table row order.
     file_rows.sort(
         key=lambda row: (
-            *_input_key(row[0], row[1]),
-            str(row[2]),
+            *_input_key(row[0], row[1], row[2]),
             row[3] or date.min,
             str(row[4]),
         )
     )
     event_rows.sort(
         key=lambda row: (
-            *_input_key(row[0], row[1]),
-            str(row[2]),
+            *_input_key(row[0], row[1], row[2]),
             row[3] or date.min,
             str(row[4]),
             str(row[5]),
@@ -726,11 +745,11 @@ def summarize(
 
     warnings = 0
     metric_counts = {"error": 0, "warning": 0, "info": 0}
-    holdings_findings: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
-    metrics_findings: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
-    event_info: dict[tuple[str, str], tuple[str, str, date | None]] = {}
+    holdings_findings: dict[_InputKey, list[tuple[str, str, str]]] = {}
+    metrics_findings: dict[_InputKey, list[tuple[str, str, str]]] = {}
+    event_info: dict[_InputKey, tuple[str, str, date | None]] = {}
     for sha, source_id, fund_ticker, as_of_date, check, severity, detail in event_rows:
-        key = _input_key(sha, source_id)
+        key = _input_key(sha, source_id, fund_ticker)
         finding = (str(check), str(severity), str(detail))
         event_info.setdefault(key, (str(fund_ticker), str(source_id), as_of_date))
         if _is_metrics_check(str(check), str(source_id), metrics_sources):
@@ -741,11 +760,11 @@ def summarize(
         if severity == "warning":
             warnings += 1
 
-    inputs: dict[tuple[str, str], _Input] = {}
-    versions_by_input: dict[tuple[str, str], list[tuple[str, date | None, str]]] = {}
-    input_status: dict[tuple[str, str], str] = {}
+    inputs: dict[_InputKey, _Input] = {}
+    versions_by_input: dict[_InputKey, list[tuple[str, date | None, str]]] = {}
+    input_status: dict[_InputKey, str] = {}
     for sha, source_id, fund_ticker, as_of_date, status in file_rows:
-        key = _input_key(sha, source_id)
+        key = _input_key(sha, source_id, fund_ticker)
         entry = inputs.get(key)
         if entry is None:
             entry = _Input(source_id=str(source_id))
@@ -781,7 +800,9 @@ def summarize(
                 fund_ticker=str(fund_ticker),
                 as_of_date=as_of_date,
                 source_id=str(source_id),
-                findings=tuple(sorted(holdings_findings.get(_input_key(sha, source_id), []))),
+                findings=tuple(
+                    sorted(holdings_findings.get(_input_key(sha, source_id, fund_ticker), []))
+                ),
             )
         )
     excluded_files.sort(
@@ -957,19 +978,19 @@ def _metrics_summary(
     *,
     con: duckdb.DuckDBPyConnection,
     metadata: dict[str, tuple[str, str, str]],
-    inputs: dict[tuple[str, str], _Input],
-    versions_by_input: dict[tuple[str, str], list[tuple[str, date | None, str]]],
-    metrics_findings: dict[tuple[str, str], list[tuple[str, str, str]]],
+    inputs: dict[_InputKey, _Input],
+    versions_by_input: dict[_InputKey, list[tuple[str, date | None, str]]],
+    metrics_findings: dict[_InputKey, list[tuple[str, str, str]]],
     metrics_sources: set[str],
-    event_info: dict[tuple[str, str], tuple[str, str, date | None]],
+    event_info: dict[_InputKey, tuple[str, str, date | None]],
     counts: dict[str, int],
     asof: date | None = None,
 ) -> MetricsSummary:
     """Build the fund-metrics section of the summary (D66, interfaces wave 06 §4).
 
-    A metrics input is one raw file parsed for one metrics source. Its versions
-    may span many dates (a NAV history), so inclusion is accounted per input
-    while findings, funds and the latest date per issuer come from the rows.
+    A metrics input is one fund's raw file parsed for one metrics source. Its
+    versions may span many dates (a NAV history), so inclusion is accounted per
+    input while findings, funds and the latest date per issuer come from the rows.
     An errored input passes only when its versions are all excluded; an errored
     input with no version at all (a metrics parser failure recorded against the
     raw file's source) is inconsistent, because nothing was excluded.

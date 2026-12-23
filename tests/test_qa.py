@@ -248,6 +248,41 @@ def test_errored_file_without_a_version_row_is_inconsistent_and_exits_one(tmp_pa
     assert "    error parse_error: ValueError: bad table" in text
 
 
+def test_findings_stay_with_the_fund_when_two_funds_store_one_file(tmp_path: Path) -> None:
+    con = _connect(tmp_path)
+    _file_version(con, SHA_A, fund="SYNA")
+    _holding(con, 1, security_id="ISIN:SYN1", fund="SYNA")
+    _file_version(con, SHA_A, fund="SYNC", status="excluded")
+    _file_version(con, SHA_A, fund="SYND", status="excluded")
+    _qa_event(con, SHA_A, fund="SYNC", check="parse_error", detail="SYNC failed")
+    _qa_event(con, SHA_A, fund="SYND", check="parse_error", detail="SYND failed")
+    summary = summarize(con)
+    assert (summary.files_included, summary.files_excluded) == (1, 2)
+    assert summary.inconsistent_files == ()
+    assert [(entry.fund_ticker, entry.findings) for entry in summary.excluded_files] == [
+        ("SYNC", (("parse_error", "error", "SYNC failed"),)),
+        ("SYND", (("parse_error", "error", "SYND failed"),)),
+    ]
+    assert exit_code(summary) == 0
+
+
+def test_asof_leaves_out_findings_of_a_fund_that_stored_the_file_later(tmp_path: Path) -> None:
+    con = _connect(tmp_path, sources=True)
+    _source(con, "syn_csv", issuer="synthetic", kind="daily_holdings")
+    _file_version(con, SHA_A, fund="SYNA")
+    _holding(con, 1, security_id="ISIN:SYN1", fund="SYNA")
+    later = datetime(2026, 11, 10, 22, tzinfo=UTC)
+    _file_version(con, SHA_A, fund="SYNC", status="excluded", known_at=later)
+    _qa_event(con, SHA_A, fund="SYNC", check="parse_error")
+    _qa_event(con, SHA_A, fund="SYNC", check="negative_weight", severity="warning")
+    before = summarize(con, asof=date(2026, 11, 4))
+    assert (before.files_included, before.files_excluded, before.warnings) == (1, 0, 0)
+    assert before.inconsistent_files == ()
+    after = summarize(con, asof=date(2026, 11, 10))
+    assert (after.files_included, after.files_excluded, after.warnings) == (1, 1, 1)
+    assert exit_code(after) == 0
+
+
 def test_missing_tables_exit_one(tmp_path: Path) -> None:
     con = _connect(tmp_path, tables=False)
     summary = summarize(con)
@@ -837,7 +872,7 @@ def test_metrics_files_funds_and_latest_dates(tmp_path: Path) -> None:
     assert "  funds with metrics: 2" in text
     assert "    bmo 2026-10-29" in text
     assert "    evolve 2026-10-20" in text
-    # A file is one stored input per source: the three dated versions of the
+    # A file is one fund's stored input: the three dated versions of the
     # BMO metrics history are one metrics file, and the top line still counts
     # holdings inputs only.
     assert "files: 1 total (1 included, 0 excluded)" in text
