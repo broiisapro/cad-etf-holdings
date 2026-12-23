@@ -241,8 +241,8 @@ Per file, before it enters derived tables:
 - Weight sums. A daily file must sum to 1 within an asset-class tolerance; a quarterly
   disclosure (a partial top-holdings list) is instead checked against the total printed in
   the document, never against 1 (D38). Any file whose weights sum to more than
-  `1 + tolerance` is an error (`weight_sum_over_one`), daily or quarterly, partial or not
-  (D56). The tolerance accounts for rounding:
+  `1 + tolerance` is an error (`weight_sum_over_one`), daily or quarterly (D56); the one
+  exception is the partial-list allowance below. The tolerance accounts for rounding:
   `min(0.02, max(asset-class tolerance, n_rows × half of the smallest unit printed in the
   file))`, using the parser's `weight_decimals` note.
 - Duplicate lines (D51). The same non-null `security_id` on two rows is an error
