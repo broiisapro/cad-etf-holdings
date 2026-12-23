@@ -28,7 +28,7 @@ from etfh.dataset import (
     render_data_dictionary,
 )
 from etfh.trends import fund_trends
-from tests._digest_helpers import make_con, metric, two_snapshot_store
+from tests._digest_helpers import holding, make_con, metric, two_snapshot_store
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RAW_ROOT = REPO_ROOT / "tests" / "fixtures" / "raw_synthetic"
@@ -214,6 +214,8 @@ def test_dictionary_is_generated_from_code_and_covers_every_column(
     assert analytics.FLOW_METHOD in text
     assert "D79" in text
     assert "fraction of fund weight" in text
+    assert "(0-1)" not in text
+    assert "; 0-1)" not in text
 
 
 # ---------------------------------------------------------------------------
@@ -315,6 +317,25 @@ def test_values_match_the_analytics_layer(
     expected_rounded = _round_floats(expected_trends)
     assert actual_trends.equals(expected_rounded)
     assert trends["asof"].max() == ASOF
+
+
+def test_leveraged_funds_keep_aggregates_above_one(tmp_path: Path) -> None:
+    """D107: the release carries the real figure, never one capped at 1."""
+    con = make_con(
+        [
+            holding("LEVA", "ISIN:AA0000000001", 1.25),
+            holding("LEVB", "ISIN:AA0000000001", 1.10),
+        ]
+    )
+    try:
+        build_dataset(con, tmp_path / "release", asof=ASOF)
+    finally:
+        con.close()
+    concentration = _read_csv(tmp_path / "release" / "concentration.csv")
+    assert concentration["top10_weight"].to_list() == pytest.approx([1.25, 1.10])
+    assert concentration["hhi"].to_list() == pytest.approx([1.5625, 1.21])
+    overlaps = _read_csv(tmp_path / "release" / "overlap_matrix.csv")["overlap"].to_list()
+    assert overlaps == pytest.approx([1.25, 1.10, 1.10, 1.10])
 
 
 def test_asof_cutoff_hides_later_versions(
