@@ -97,6 +97,7 @@ class FakeConcentration:
     top10_weight: float
     hhi: float
     partial: bool
+    stale: bool = False
 
 
 @dataclass(frozen=True)
@@ -107,6 +108,10 @@ class FakeOverlap:
     overlap: float
     common: pl.DataFrame
     partial: bool
+    as_of_date_a: date | None = AS_OF
+    as_of_date_b: date | None = AS_OF
+    stale_a: bool = False
+    stale_b: bool = False
 
 
 def _weights(fund: str) -> dict[str, float]:
@@ -188,6 +193,10 @@ def overlap_matrix(con: Any, funds: Sequence[str], asof: date) -> pl.DataFrame:
                 overlap(con, fund_a, fund_b, asof).overlap for fund_a in funds for fund_b in funds
             ],
         }
+    ).with_columns(
+        pl.lit(AS_OF).alias("as_of_date_a"),
+        pl.lit(AS_OF).alias("as_of_date_b"),
+        pl.lit(False).alias("stale"),
     )
 
 
@@ -318,6 +327,8 @@ def build_fake_analytics() -> ModuleType:
     module.flows = flows
     module.FLOW_METHOD = _REAL_FLOW_METHOD
     module.FundNotFoundError = _REAL_FUND_NOT_FOUND
+    module.is_stale = _real_analytics.is_stale
+    module.oldest_current_date = _real_analytics.oldest_current_date
     return module
 
 
