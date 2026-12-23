@@ -6,7 +6,9 @@ week-start and week-end snapshots), computed by
 :func:`etfh.digest.compare.compare_week`, so every point equals what the digest
 of that week reports. Quarterly lists are excluded as in the weekly comparison,
 and weeks before the fund's first comparable portfolio are left out rather than
-shown as zero. A week in which nothing new was published has zero turnover.
+shown as zero. A week in which nothing new was published has zero turnover; a
+week that ends with a stale portfolio (:func:`etfh.analytics.is_stale`) keeps its
+point with both values null, so the series stops instead of repeating itself.
 
 The series has at most :data:`etfh.digest.schema.TREND_WEEKS` points, the digest
 week last. All values are aggregates (D79).
@@ -54,8 +56,9 @@ def trend_points(
 
 
 def _point(week_end: date, comparison: WeekComparison) -> dict[str, Any]:
+    stale = comparison.stale_end
     return {
         "week_end": iso_date(week_end),
-        "top10_weight": round_value(comparison.top_weight_end),
-        "turnover": round_value(comparison.turnover),
+        "top10_weight": None if stale else round_value(comparison.top_weight_end),
+        "turnover": None if stale else round_value(comparison.turnover),
     }

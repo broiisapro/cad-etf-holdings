@@ -7,7 +7,7 @@ last eight weeks, which securities the most tracked funds hold and how that
 breadth changed, and which fund pairs became more or less similar. It is
 computed from the point-in-time tables (D7, D30), so it never sees a file
 published after the week end, and it serialises to the versioned document of
-interfaces-08 §3 (``schema_version`` 2; v1 readers stay supported)::
+interfaces-08 §3 (``schema_version`` 3; v1 and v2 documents stay readable)::
 
     from etfh.digest import build_digest, default_week_end, validate_digest
 

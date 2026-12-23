@@ -1,7 +1,7 @@
 """Build the weekly "what changed" digest document (FR-3.1 data half).
 
 ``build_digest`` turns one built database into the JSON-ready document of
-interfaces-08 §3 (``schema_version`` 2): for every fund with a comparable
+interfaces-08 §3 (``schema_version`` 3): for every fund with a comparable
 portfolio by ``week_end``, what was added, dropped, reweighted, how much the
 portfolio turned over, how concentrated it is, how much money the share count
 implies moved, how its top-10 weight and turnover moved over the last eight
@@ -25,6 +25,13 @@ The document is deliberately silent about *why* a fund has no data: funds whose
 only versions are quarterly top-holdings files are listed in
 ``quality.funds_without_data`` rather than reported with a comparison of partial
 lists (interfaces-08 §3).
+
+A fund whose newest portfolio is stale at the week end
+(:func:`etfh.analytics.is_stale`) keeps its own row, dated and marked ``stale``
+with a null turnover. It is left out of ``ownership`` and ``overlap_shifts``, and
+``quality.stale_funds`` names it with its portfolio date. A pair is also left out
+of ``overlap_shifts`` when a side was stale at the week start: the shift would
+then cover the whole gap instead of one week.
 """
 
 from __future__ import annotations
@@ -82,6 +89,7 @@ def build_digest(
     snapshots: list[FundOwnership] = []
     tickers: list[str] = []
     overlap_funds: list[str] = []
+    stale_funds: list[dict[str, str]] = []
     for fund in universe:
         comparison = compare_week(con, fund.ticker, start, week_end, top_n=top_n)
         if comparison is None:
@@ -102,7 +110,8 @@ def build_digest(
                     "drops": comparison.drops,
                     "weight_changes": comparison.weight_changes,
                 },
-                "turnover": round_value(comparison.turnover),
+                "stale": comparison.stale_end,
+                "turnover": None if comparison.stale_end else round_value(comparison.turnover),
                 "top10_weight_start": round_value(comparison.top_weight_start),
                 "top10_weight_end": round_value(comparison.top_weight_end),
                 "flow_estimate_sum": flow_sum,
@@ -112,16 +121,25 @@ def build_digest(
                 "trend": trend_points(con, fund.ticker, week_end, comparison, top_n=top_n),
             }
         )
+        tickers.append(fund.ticker)
+        if comparison.stale_end:
+            stale_funds.append(
+                {
+                    "ticker": fund.ticker,
+                    "portfolio_date": iso_date(comparison.end.as_of_date),
+                }
+            )
+            continue
+        first = comparison.end if comparison.stale_start else comparison.start
         snapshots.append(
             FundOwnership(
                 ticker=fund.ticker,
                 disclosed=disclosed,
-                start_rows=comparison.start.rows,
+                start_rows=first.rows,
                 end_rows=comparison.end.rows,
             )
         )
-        tickers.append(fund.ticker)
-        if comparison.known_at_week_start:
+        if comparison.known_at_week_start and not comparison.stale_start:
             overlap_funds.append(fund.ticker)
 
     return {
@@ -134,7 +152,7 @@ def build_digest(
         "funds": entries,
         "ownership": ownership_section(snapshots, top_n=ownership_top_n),
         "overlap_shifts": _overlap_shifts(con, overlap_funds, start, week_end, overlap_threshold),
-        "quality": _quality(con, universe, set(tickers)),
+        "quality": {**_quality(con, universe, set(tickers)), "stale_funds": stale_funds},
     }
 
 
@@ -169,7 +187,7 @@ def _overlap_shifts(
     end: date,
     threshold: float,
 ) -> list[dict[str, Any]]:
-    """Overlap shifts for every pair of funds that has a portfolio at both cutoffs."""
+    """Overlap shifts for every pair with a current portfolio at both cutoffs."""
     rows: list[dict[str, Any]] = []
     for index, fund_a in enumerate(tickers):
         for fund_b in tickers[index + 1 :]:
