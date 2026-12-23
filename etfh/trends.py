@@ -13,6 +13,11 @@ portfolio is known; a weekend or holiday repeats the latest version known by
 then. Days before a fund's first known version are omitted, so a range before
 any data is empty rather than a series of fabricated zeros.
 
+A series stops when its portfolio goes stale (:func:`etfh.analytics.is_stale`,
+judged on each row's own date): the row stays, with its portfolio date and
+``stale`` true, but every figure is null instead of repeating the last value.
+The series resumes with the next current portfolio.
+
 Per-fund columns:
 
 - ``asof`` — the query date of the row;
@@ -26,14 +31,18 @@ Per-fund columns:
   excluded, duplicate lines summed, unmatched rows matched by name/ticker/
   currency). It is null on the first known day, and null whenever either the
   current or previous selection is partial so partial quarterly lists never mix
-  into the daily turnover series (D52);
+  into the daily turnover series (D52). It is also null once stale and on the
+  first current day after a stale stretch, because that change took weeks;
 - ``partial`` — true when the selected version is a quarterly disclosure, a
-  synthetic PDF or a daily file the build flagged as ``partial_list``.
+  synthetic PDF or a daily file the build flagged as ``partial_list``;
+- ``stale`` — true when the selected portfolio is too old to be current; the
+  four figures are null on such a row.
 
 Per-pair columns: ``asof``, ``as_of_date_a``, ``as_of_date_b``, ``overlap``
 (``sum(min(w_a, w_b))`` over common security ids, excluding cash/derivatives
-and unmatched rows), ``n_common`` and ``partial`` (true when either selection
-is partial). Rows start on the first date both funds have a known portfolio.
+and unmatched rows), ``n_common``, ``partial`` (true when either selection is
+partial) and ``stale`` (true when either is stale; ``overlap`` and ``n_common``
+are then null). Rows start on the first date both funds have a known portfolio.
 
 ``ValueError`` is raised when ``start > end``; an unknown fund raises
 :class:`etfh.analytics.FundNotFoundError`. Outputs are aggregates only (D79).
@@ -48,7 +57,7 @@ from typing import Any
 import duckdb
 import polars as pl
 
-from etfh.analytics import FundNotFoundError
+from etfh.analytics import FundNotFoundError, is_stale
 from etfh.asof import cutoff_utc
 from etfh.types import FileFormat, SourceKind
 
@@ -67,6 +76,7 @@ _FUND_SCHEMA: dict[str, Any] = {
     "hhi": pl.Float64,
     "turnover": pl.Float64,
     "partial": pl.Boolean,
+    "stale": pl.Boolean,
 }
 
 FUND_TRENDS_COLUMNS: tuple[str, ...] = tuple(_FUND_SCHEMA)
@@ -78,6 +88,7 @@ _PAIR_SCHEMA: dict[str, Any] = {
     "overlap": pl.Float64,
     "n_common": pl.Int64,
     "partial": pl.Boolean,
+    "stale": pl.Boolean,
 }
 
 PAIR_TRENDS_COLUMNS: tuple[str, ...] = tuple(_PAIR_SCHEMA)
@@ -119,6 +130,9 @@ class _Selection:
     priority: int
     partial: bool
 
+    def stale(self, asof: date) -> bool:
+        return is_stale(self.as_of_date, asof, quarterly=self.priority == 1)
+
 
 def fund_trends(
     con: duckdb.DuckDBPyConnection,
@@ -137,24 +151,31 @@ def fund_trends(
     metrics_cache: dict[_Selection, tuple[int, float, float]] = {}
     result: list[dict[str, object]] = []
     previous: _Selection | None = None
+    previous_stale = False
     if start > date.min:
         previous = _select_at(versions, start - timedelta(days=1))
+        previous_stale = previous is not None and previous.stale(start - timedelta(days=1))
     day = start
     while day <= end:
         selected = _select_at(versions, day)
         if selected is not None:
-            current_rows = _rows_for(holdings_rows, fund, selected, selection_row_cache)
-            if selected not in metrics_cache:
-                metrics_cache[selected] = _concentration(current_rows)
-            n_holdings, top10_weight, hhi = metrics_cache[selected]
-            turnover: float | None
-            if previous is None or selected.partial or previous.partial:
-                turnover = None
-            elif selected == previous:
-                turnover = 0.0
-            else:
-                previous_rows = _rows_for(holdings_rows, fund, previous, selection_row_cache)
-                turnover = _turnover(previous_rows, current_rows)
+            stale = selected.stale(day)
+            n_holdings: int | None = None
+            top10_weight: float | None = None
+            hhi: float | None = None
+            turnover: float | None = None
+            if not stale:
+                current_rows = _rows_for(holdings_rows, fund, selected, selection_row_cache)
+                if selected not in metrics_cache:
+                    metrics_cache[selected] = _concentration(current_rows)
+                n_holdings, top10_weight, hhi = metrics_cache[selected]
+                if previous is None or previous_stale or selected.partial or previous.partial:
+                    turnover = None
+                elif selected == previous:
+                    turnover = 0.0
+                else:
+                    previous_rows = _rows_for(holdings_rows, fund, previous, selection_row_cache)
+                    turnover = _turnover(previous_rows, current_rows)
             result.append(
                 {
                     "asof": day,
@@ -164,9 +185,11 @@ def fund_trends(
                     "hhi": hhi,
                     "turnover": turnover,
                     "partial": selected.partial,
+                    "stale": stale,
                 }
             )
             previous = selected
+            previous_stale = stale
         day += timedelta(days=1)
     return pl.DataFrame(result, schema=_FUND_SCHEMA).select(list(FUND_TRENDS_COLUMNS))
 
@@ -198,12 +221,16 @@ def pair_trends(
         selected_a = _select_at(versions_a, day)
         selected_b = selected_a if a == b else _select_at(versions_b, day)
         if selected_a is not None and selected_b is not None:
-            rows_a = _rows_for(holdings_rows, a, selected_a, row_cache_a)
-            rows_b = rows_a if a == b else _rows_for(holdings_rows, b, selected_b, row_cache_b)
-            key = (selected_a, selected_b)
-            if key not in overlap_cache:
-                overlap_cache[key] = _overlap(rows_a, rows_b)
-            overlap, n_common = overlap_cache[key]
+            stale = selected_a.stale(day) or selected_b.stale(day)
+            overlap: float | None = None
+            n_common: int | None = None
+            if not stale:
+                rows_a = _rows_for(holdings_rows, a, selected_a, row_cache_a)
+                rows_b = rows_a if a == b else _rows_for(holdings_rows, b, selected_b, row_cache_b)
+                key = (selected_a, selected_b)
+                if key not in overlap_cache:
+                    overlap_cache[key] = _overlap(rows_a, rows_b)
+                overlap, n_common = overlap_cache[key]
             result.append(
                 {
                     "asof": day,
@@ -212,6 +239,7 @@ def pair_trends(
                     "overlap": overlap,
                     "n_common": n_common,
                     "partial": selected_a.partial or selected_b.partial,
+                    "stale": stale,
                 }
             )
         day += timedelta(days=1)
