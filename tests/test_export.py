@@ -73,7 +73,14 @@ def test_columns_are_aggregates_only(built: tuple[Path, BuildResult, Path]) -> N
     concentration = _read(out_dir / "concentration.csv")
     breakdown = _read(out_dir / "sector_breakdown.csv")
     trends = _read(out_dir / "trends.csv")
-    assert matrix.columns == ["fund_a", "fund_b", "overlap"]
+    assert matrix.columns == [
+        "fund_a",
+        "fund_b",
+        "overlap",
+        "as_of_date_a",
+        "as_of_date_b",
+        "stale",
+    ]
     assert concentration.columns == [
         "fund",
         "as_of_date",
@@ -81,8 +88,9 @@ def test_columns_are_aggregates_only(built: tuple[Path, BuildResult, Path]) -> N
         "top10_weight",
         "hhi",
         "partial",
+        "stale",
     ]
-    assert breakdown.columns == ["fund", "as_of_date", "sector", "weight"]
+    assert breakdown.columns == ["fund", "as_of_date", "sector", "weight", "stale"]
     assert trends.columns == [
         "fund",
         "asof",
@@ -92,6 +100,7 @@ def test_columns_are_aggregates_only(built: tuple[Path, BuildResult, Path]) -> N
         "hhi",
         "turnover",
         "partial",
+        "stale",
     ]
     for frame in (matrix, concentration, breakdown, trends):
         for column in _FORBIDDEN_COLUMNS:

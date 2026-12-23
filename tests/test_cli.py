@@ -341,9 +341,16 @@ def test_overlap_json_matches_the_expected_fixture(fixture_build: Path) -> None:
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)
     expected = json.loads((FIXTURES / "expected_overlap.json").read_text(encoding="utf-8"))
-    assert payload == expected
-    expected_text = (FIXTURES / "expected_overlap.json").read_text(encoding="utf-8").rstrip("\n")
-    assert result.output.strip() == expected_text
+    dated = {
+        "as_of_date_a": "2026-11-02",
+        "as_of_date_b": "2026-11-02",
+        "stale_a": False,
+        "stale_b": False,
+    }
+    assert payload == {**expected, **dated}
+    # The new fields follow the fixture's, which keep their exact text and order.
+    expected_text = (FIXTURES / "expected_overlap.json").read_text(encoding="utf-8").rstrip()
+    assert result.output.startswith(expected_text.removesuffix("\n}"))
 
 
 def test_overlap_human_output(fixture_build: Path) -> None:
@@ -361,6 +368,8 @@ def test_overlap_human_output(fixture_build: Path) -> None:
     )
     assert result.exit_code == 0, result.output
     assert "overlap SYNA / SYNB as of 2026-11-02: 0.2484 (24.84%)" in result.output
+    assert "portfolio dates: SYNA 2026-11-02, SYNB 2026-11-02" in result.output
+    assert "stale" not in result.output
     assert "8 common holdings" in result.output
     assert "ISIN:CA600000AA15" in result.output
 

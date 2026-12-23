@@ -247,7 +247,7 @@ def test_late_known_version_does_not_leak_into_an_earlier_asof() -> None:
 def test_breakdown_sums_by_sector_and_country() -> None:
     con = make_con(standard_rows())
     sectors = analytics.breakdown(con, "XFUND", AS_OF, "sector")
-    assert sectors.columns == ["key", "weight"]
+    assert sectors.columns == ["key", "weight", "as_of_date", "stale"]
     assert dict(zip(sectors["key"], sectors["weight"], strict=True)) == pytest.approx(
         {"Technology": 0.65, "Energy": 0.30, "Unknown": 0.05}
     )
@@ -262,7 +262,7 @@ def test_breakdown_is_empty_when_nothing_is_known() -> None:
     con = make_con(standard_rows())
     frame = analytics.breakdown(con, "XFUND", date(2026, 10, 1), "sector")
     assert frame.is_empty()
-    assert frame.columns == ["key", "weight"]
+    assert frame.columns == ["key", "weight", "as_of_date", "stale"]
 
 
 def test_overlap_matrix_is_complete_and_preserves_input_order() -> None:

@@ -29,6 +29,7 @@ from etfh.dashboard.format import (
     format_amount,
     format_count,
     format_number,
+    fund_dates_label,
     percent,
 )
 
@@ -173,6 +174,8 @@ def pair_overlap_chart(series: pl.DataFrame, *, title: str) -> alt.Chart:
             y=alt.Y("overlap:Q", title="Overlap", axis=alt.Axis(format=".0%")),
             tooltip=[
                 alt.Tooltip("asof:T", title="As of"),
+                alt.Tooltip("as_of_date_a:T", title="Portfolio date A"),
+                alt.Tooltip("as_of_date_b:T", title="Portfolio date B"),
                 alt.Tooltip("overlap:Q", title="Overlap", format=".2%"),
                 alt.Tooltip("n_common:Q", title="Common holdings"),
             ],
@@ -199,6 +202,8 @@ def heatmap_chart(matrix: pl.DataFrame) -> alt.LayerChart:
             alt.Tooltip("fund_a:N", title="Fund A"),
             alt.Tooltip("fund_b:N", title="Fund B"),
             alt.Tooltip("overlap:Q", title="Overlap", format=".2%"),
+            alt.Tooltip("as_of_date_a:T", title="Portfolio date A"),
+            alt.Tooltip("as_of_date_b:T", title="Portfolio date B"),
         ],
     )
     labels = base.mark_text(baseline="middle", align="center").encode(
@@ -335,6 +340,11 @@ def render_fund(con: duckdb.DuckDBPyConnection, fund: str, asof: date) -> None:
     metrics = analytics.concentration(con, fund, asof)
     heading = fund if metrics.as_of_date is None else f"{fund} — {metrics.as_of_date}"
     st.subheader(heading)
+    if metrics.stale:
+        st.warning(
+            f"Stale portfolio: the last one known for {fund} is dated {metrics.as_of_date}, too "
+            f"old to be current on {asof}. The figures below describe that date."
+        )
     if metrics.partial:
         st.info("Top holdings only: this source publishes only part of the portfolio.")
     columns = st.columns(3)
@@ -428,6 +438,9 @@ def render_week(db_file: Path, asof: date, *, demo_mode: bool) -> None:
         st.caption("No fund has a comparable portfolio for this week yet.")
         return
     st.dataframe(funds, width="stretch", hide_index=True)
+    stale = weekly.stale_label(document)
+    if stale:
+        st.warning(f"Stale portfolios, left out of the overlap shifts: {stale}.")
 
     st.subheader("Security changes")
     changes = weekly.changes_table(document)
@@ -452,6 +465,15 @@ def render_week(db_file: Path, asof: date, *, demo_mode: bool) -> None:
     st.caption(weekly.quality_label(document))
 
 
+def _warn_stale(funds: list[tuple[str, date | None]], asof: date) -> None:
+    """Warn that an overlap uses portfolios too old to be current, naming them."""
+    if funds:
+        st.warning(
+            f"Stale portfolios, not current on {asof}: {fund_dates_label(funds)}. "
+            "The overlap compares the portfolios of the dates shown."
+        )
+
+
 def render_overlap(con: duckdb.DuckDBPyConnection, funds: list[str], asof: date) -> None:
     """Pairwise overlap between two chosen funds and their common holdings."""
     left, right = st.columns(2)
@@ -462,6 +484,12 @@ def render_overlap(con: duckdb.DuckDBPyConnection, funds: list[str], asof: date)
         return
     result = analytics.overlap(con, fund_a, fund_b, asof)
     st.metric("Overlap", percent(result.overlap))
+    sides = [
+        (fund_a, result.as_of_date_a, result.stale_a),
+        (fund_b, result.as_of_date_b, result.stale_b),
+    ]
+    st.caption(f"Portfolio dates: {fund_dates_label((fund, day) for fund, day, _ in sides)}.")
+    _warn_stale([(fund, day) for fund, day, stale in sides if stale], asof)
     if result.partial:
         st.info("Top holdings only: at least one fund publishes only part of its portfolio.")
     note = quality.understated_note(
@@ -492,6 +520,8 @@ def render_heatmap(con: duckdb.DuckDBPyConnection, funds: list[str], asof: date)
     if matrix.is_empty():
         st.caption("No overlap data as of this date.")
         return
+    portfolios = matrix.filter(pl.col("fund_a") == pl.col("fund_b"))
+    _warn_stale(portfolios.filter(pl.col("stale")).select("fund_a", "as_of_date_a").rows(), asof)
     note = quality.understated_note(list(quality.fund_qualities(con, chosen, asof).values()))
     if note:
         st.warning(note)
@@ -503,7 +533,8 @@ def render_owners(con: duckdb.DuckDBPyConnection, asof: date) -> None:
     st.subheader("Security owners")
     st.caption(
         "Funds holding one security as of the selected date; values use each fund's "
-        "published same-date AUM only. Top-holdings-only lists are excluded unless included."
+        "published same-date AUM only. Top-holdings-only lists are excluded unless included. "
+        "Funds with a stale portfolio are named but never counted."
     )
     query_column, partial_column, window_column = st.columns([2.8, 1.5, 1.2])
     query = query_column.text_input(
@@ -545,7 +576,9 @@ def render_owners(con: duckdb.DuckDBPyConnection, asof: date) -> None:
     st.caption(f"Security id: {security_id}")
     start = owners.window_start(asof, owners.OWNERS_WINDOWS[window_label])
     try:
-        snapshot = ownership_engine.owners(con, security_id, asof, include_partial=include_partial)
+        known = ownership_engine.owners(
+            con, security_id, asof, include_partial=include_partial, include_stale=True
+        )
         history = ownership_engine.ownership_history(
             con, security_id, start, asof, include_partial=include_partial
         )
@@ -555,6 +588,8 @@ def render_owners(con: duckdb.DuckDBPyConnection, asof: date) -> None:
         )
         return
 
+    snapshot = known.filter(~pl.col("stale"))
+    stale = known.filter(pl.col("stale")).sort("fund")
     complete = snapshot.filter(~pl.col("partial"))
     totals = owners.owner_totals(complete)
     if snapshot.is_empty():
@@ -579,6 +614,11 @@ def render_owners(con: duckdb.DuckDBPyConnection, asof: date) -> None:
                 "and excluded from the totals above."
             )
         st.dataframe(owners.owners_table(snapshot), width="stretch", hide_index=True)
+    if not stale.is_empty():
+        st.warning(
+            "Not counted, because the last portfolio that held this security is stale: "
+            f"{fund_dates_label(stale.select('fund', 'as_of_date').rows())}."
+        )
 
     st.subheader("Ownership history")
     st.caption(f"{start.isoformat()} to {asof.isoformat()}; complete owners only in the chart.")
@@ -627,8 +667,15 @@ def render_trends(
             f"No portfolio for {fund} is known between {start.isoformat()} and {asof.isoformat()}."
         )
         return
+    if series["stale"][-1]:
+        st.warning(
+            f"Stale portfolio: the last one known for {fund} is dated "
+            f"{series['as_of_date'][-1]}, too old to be current on {asof}. "
+            "The series stops where it went stale."
+        )
     latest = trends.latest_fund_point(series)
-    if latest is None:  # pragma: no cover - guarded by the empty check above
+    if latest is None:
+        st.caption(f"No current portfolio for {fund} in this window.")
         return
     metrics = st.columns(4)
     metrics[0].metric("Fund holdings", format_count(latest.n_holdings))
@@ -666,8 +713,15 @@ def render_trends(
     if pair_series.is_empty():
         st.caption(f"No overlapping as-of dates for {fund} and {compare} in this window.")
         return
+    if pair_series["stale"][-1]:
+        st.warning(
+            "Stale portfolio: the pair is last compared where both were current. Last dates: "
+            f"{fund} {pair_series['as_of_date_a'][-1]}, "
+            f"{compare} {pair_series['as_of_date_b'][-1]}."
+        )
     latest_pair = trends.latest_pair_point(pair_series)
-    if latest_pair is None:  # pragma: no cover - guarded by the empty check above
+    if latest_pair is None:
+        st.caption(f"{fund} and {compare} were never both current in this window.")
         return
     pair_metrics = st.columns(2)
     pair_metrics[0].metric("Pair overlap", percent(latest_pair.overlap))
@@ -702,6 +756,12 @@ def render(con: duckdb.DuckDBPyConnection, *, db_file: Path, demo_mode: bool = F
         asof: date = picked if isinstance(picked, date) else latest
         if preview.partial:
             st.caption("Top holdings only for this fund.")
+        # The demo's reference date is far in the future, so everything is old there.
+        if preview.stale and not demo_mode:
+            st.warning(
+                f"{fund} has no current portfolio: the newest is dated {preview.as_of_date}, "
+                "which is the as-of date preselected here."
+            )
         if demo_mode:
             st.caption("Database: synthetic demo (temporary build)")
         else:

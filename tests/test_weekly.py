@@ -269,7 +269,7 @@ def test_the_published_json_is_the_validated_document(tmp_path: Path) -> None:
     )
     assert result.exit_code == 0, result.output
     document = json.loads((out / "data" / f"{NEWEST_PORTFOLIO_DATE.isoformat()}.json").read_text())
-    assert document["schema_version"] == 2
+    assert document["schema_version"] == 3
     assert document["week_end"] == NEWEST_PORTFOLIO_DATE.isoformat()
     assert document["public"] is True
     assert document["demo"] is False

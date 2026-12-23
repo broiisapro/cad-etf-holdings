@@ -105,6 +105,7 @@ def test_fund_table_formats_like_the_other_tabs(public_doc: dict[str, Any]) -> N
         "Fund",
         "Name",
         "Status",
+        "Portfolio date",
         "Adds",
         "Drops",
         "Weight changes",
@@ -115,6 +116,7 @@ def test_fund_table_formats_like_the_other_tabs(public_doc: dict[str, Any]) -> N
     rows = {row["Fund"]: row for row in table.to_dicts()}
     assert list(rows) == ["RLEQ", "SYNA"]
     assert rows["RLEQ"]["Status"] == "OK"
+    assert rows["RLEQ"]["Portfolio date"] == "2026-10-23"
     assert (rows["RLEQ"]["Adds"], rows["RLEQ"]["Drops"]) == ("3", "1")
     assert rows["RLEQ"]["Weight changes"] == "9"
     assert rows["RLEQ"]["Turnover"] == "2.07%"
@@ -145,6 +147,7 @@ def test_fund_table_handles_a_week_without_funds() -> None:
         "Fund",
         "Name",
         "Status",
+        "Portfolio date",
         "Adds",
         "Drops",
         "Weight changes",

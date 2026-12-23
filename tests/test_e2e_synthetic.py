@@ -117,7 +117,8 @@ def test_overlap_json_equals_the_committed_fixture(e2e_build: tuple[Path, BuildR
     )
     assert cli.exit_code == 0, cli.output
     expected = json.loads(EXPECTED_OVERLAP.read_text(encoding="utf-8"))
-    assert json.loads(cli.output) == expected
+    payload = json.loads(cli.output)
+    assert {key: payload[key] for key in expected} == expected
 
 
 def test_overlap_one_day_later_breaks_the_lookahead_trap(

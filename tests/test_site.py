@@ -172,7 +172,7 @@ def test_changes_table_is_semantic(site: tuple[Path, list[Path]]) -> None:
     table = table_slice(page, "changes")
     assert table.count("<caption>") == 1
     assert hidden_cells(table) == []
-    assert table.count('scope="col"') == 9
+    assert table.count('scope="col"') == 10
     assert table.count('scope="row"') == 4
     assert '<td class="num">+1,250,000</td>' in table
     assert '<td class="num">-340,000</td>' in table
@@ -422,7 +422,7 @@ def test_stale_week_files_are_removed(tmp_path: Path) -> None:
 def test_rejects_other_schema_versions_and_empty_input(tmp_path: Path) -> None:
     document = load_digests()[0]
     with pytest.raises(ValueError, match="schema_version"):
-        render_site([{**document, "schema_version": 3}], tmp_path)
+        render_site([{**document, "schema_version": 4}], tmp_path)
     with pytest.raises(ValueError, match="schema_version"):
         render_site([{**document, "schema_version": True}], tmp_path)
     with pytest.raises(ValueError, match="at least one"):

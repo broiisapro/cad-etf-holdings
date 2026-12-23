@@ -95,7 +95,9 @@ def _sample_history() -> pl.DataFrame:
             "partial_weight": [0.40, 0.40],
             "partial_value": [None, 800_000.0],
             "n_partial_funds_with_value": [0, 1],
-        }
+            "stale_funds": [[], []],
+        },
+        schema_overrides={"stale_funds": pl.List(pl.String)},
     )
 
 

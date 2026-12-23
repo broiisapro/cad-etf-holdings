@@ -20,6 +20,15 @@ build flagged with a ``partial_list`` info event, is reported with
 ``partial=True``; the dashboard labels it "top holdings only". The flag never
 comes from a weight-sum heuristic.
 
+A selected portfolio can also be **stale**: the as-of rule picks the newest
+version known by ``asof`` however old it is, so a fund whose source stopped
+delivering would otherwise look current for ever. :func:`is_stale` is the one
+definition every module uses (see :func:`oldest_current_date` for the two
+cadences). It depends only on the portfolio date and ``asof``, never on today's
+date, so a fund that was current on a past date still counts there (D7).
+Functions about named funds return the old portfolio with its date and a
+``stale`` flag; totals and rankings across funds leave stale funds out.
+
 Non-security lines (``CASH:``, ``DERIV:``) and unmatched rows (null
 ``security_id``) never enter overlap, because an overlap needs a shared
 identity. Concentration counts every security row, including unmatched ones:
@@ -36,17 +45,22 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
+from functools import lru_cache
 from typing import Literal
 
 import duckdb
 import polars as pl
 
 from etfh.asof import cutoff_utc
+from etfh.backfill import quarter_ends
+from etfh.quarterly import RECHECK_DAYS, expected_quarter_end
+from etfh.source_health import STALE_AFTER_BUSINESS_DAYS, business_days_since
 from etfh.types import FileFormat, SourceKind
 
 __all__ = [
     "FLOW_METHOD",
+    "QUARTER_END_SLACK_DAYS",
     "Concentration",
     "FundNotFoundError",
     "OverlapResult",
@@ -56,7 +70,9 @@ __all__ = [
     "flows",
     "funds_available",
     "holdings_asof",
+    "is_stale",
     "metrics_asof",
+    "oldest_current_date",
     "overlap",
     "overlap_matrix",
 ]
@@ -64,6 +80,10 @@ __all__ = [
 #: Label every flow row carries (D67). A flow estimate is not an official
 #: creation/redemption figure: it ignores distributions and in-kind activity.
 FLOW_METHOD = "Δshares × NAV (estimate; ignores distributions and in-kind effects)"
+
+#: A quarterly disclosure may be dated on the last business day of its quarter
+#: instead of the calendar quarter-end; collection allows the same slack.
+QUARTER_END_SLACK_DAYS = 7
 
 _NON_SECURITY_PREFIXES = ("CASH:", "DERIV:")
 _NON_SECURITY_CLASSES = ("cash", "fx", "derivative")
@@ -99,6 +119,40 @@ class FundNotFoundError(KeyError):
         super().__init__(fund)
 
 
+@lru_cache(maxsize=4096)
+def oldest_current_date(asof: date, *, quarterly: bool = False) -> date:
+    """The oldest portfolio date that still counts as current at ``asof``.
+
+    - **Daily sources** (synthetic daily files and ``partial_list`` files
+      included): a portfolio is current while ``business_days_since(as_of_date,
+      asof)`` is at most :data:`~etfh.source_health.STALE_AFTER_BUSINESS_DAYS`,
+      the limit ``etfh sources --health`` reports a source by.
+    - **Quarterly disclosures** (``quarterly``): a list is current until a newer
+      one should have been published *and* collected. Issuers must publish these
+      lists for the first and third fiscal quarters only (every list collected so
+      far follows that), so the list after 31 March is the one for 30 September,
+      two quarter-ends later. Publication takes up to
+      :data:`~etfh.quarterly.PUBLICATION_LAG_DAYS` days, and collection asks an
+      issuer again within :data:`~etfh.quarterly.RECHECK_DAYS` days of an
+      unanswered check: the March list goes stale 67 days after 30 September, on
+      6 December. A list dated up to :data:`QUARTER_END_SLACK_DAYS` days before a
+      quarter-end counts as that quarter's.
+    """
+    if quarterly:
+        newest_due = expected_quarter_end(asof - timedelta(days=RECHECK_DAYS))
+        previous = quarter_ends(1, newest_due)[0]  # strictly before newest_due
+        return previous - timedelta(days=QUARTER_END_SLACK_DAYS)
+    oldest = asof
+    while business_days_since(oldest - timedelta(days=1), asof) <= STALE_AFTER_BUSINESS_DAYS:
+        oldest -= timedelta(days=1)
+    return oldest
+
+
+def is_stale(as_of_date: date, asof: date, *, quarterly: bool = False) -> bool:
+    """Whether a portfolio dated ``as_of_date`` is too old to be current at ``asof``."""
+    return as_of_date < oldest_current_date(asof, quarterly=quarterly)
+
+
 @dataclass(frozen=True)
 class OverlapResult:
     """Pairwise overlap of two funds as of one date.
@@ -108,6 +162,10 @@ class OverlapResult:
     has one row per common security with columns ``security_id``,
     ``security_name``, ``weight_a``, ``weight_b``. ``partial`` is true when
     either fund's selected version is a quarterly top-holdings list.
+
+    ``as_of_date_a`` and ``as_of_date_b`` are the portfolio dates compared
+    (``None`` when nothing is known by ``asof``); ``stale_a`` and ``stale_b``
+    say which side is too old to be current at ``asof``.
     """
 
     fund_a: str
@@ -116,6 +174,15 @@ class OverlapResult:
     overlap: float
     common: pl.DataFrame
     partial: bool
+    as_of_date_a: date | None = None
+    as_of_date_b: date | None = None
+    stale_a: bool = False
+    stale_b: bool = False
+
+    @property
+    def stale(self) -> bool:
+        """True when either side is stale."""
+        return self.stale_a or self.stale_b
 
 
 @dataclass(frozen=True)
@@ -126,6 +193,8 @@ class Concentration:
     nothing is known by ``asof``; the metric fields are zero in that case.
     Metrics cover real security rows only (unmatched rows included, non-security
     lines excluded), and ``partial`` is true for a quarterly top-holdings list.
+    ``stale`` is true when that portfolio is too old to be current at ``asof``
+    (:func:`is_stale`); the metrics still describe it.
     """
 
     fund: str
@@ -135,6 +204,7 @@ class Concentration:
     top10_weight: float
     hhi: float
     partial: bool
+    stale: bool = False
 
 
 @dataclass(frozen=True)
@@ -143,6 +213,10 @@ class _Selection:
     file_version: int
     source_id: str
     partial: bool
+    quarterly: bool
+
+    def stale(self, asof: date) -> bool:
+        return is_stale(self.as_of_date, asof, quarterly=self.quarterly)
 
 
 def holdings_asof(con: duckdb.DuckDBPyConnection, fund: str, asof: date) -> pl.DataFrame:
@@ -162,7 +236,8 @@ def overlap(con: duckdb.DuckDBPyConnection, fund_a: str, fund_b: str, asof: date
     """Pairwise overlap between two funds as of ``asof``.
 
     A fund known by ``asof`` but with no data at all outweighs nothing: the
-    overlap is 0.0 and ``common`` is empty.
+    overlap is 0.0 and ``common`` is empty. A stale side is still compared,
+    because the caller named the fund, and is flagged on the result.
     """
     selection_a, securities_a = _securities(con, fund_a, asof)
     selection_b, securities_b = _securities(con, fund_b, asof)
@@ -189,6 +264,10 @@ def overlap(con: duckdb.DuckDBPyConnection, fund_a: str, fund_b: str, asof: date
         overlap=value,
         common=common,
         partial=partial,
+        as_of_date_a=None if selection_a is None else selection_a.as_of_date,
+        as_of_date_b=None if selection_b is None else selection_b.as_of_date,
+        stale_a=selection_a is not None and selection_a.stale(asof),
+        stale_b=selection_b is not None and selection_b.stale(asof),
     )
 
 
@@ -221,6 +300,7 @@ def concentration(con: duckdb.DuckDBPyConnection, fund: str, asof: date) -> Conc
         top10_weight=top10,
         hhi=hhi,
         partial=selection.partial,
+        stale=selection.stale(asof),
     )
 
 
@@ -240,16 +320,29 @@ def breakdown(
 ) -> pl.DataFrame:
     """Weight per ``sector`` or ``country`` for ``fund`` as of ``asof``.
 
-    Columns are ``key`` and ``weight``; every row of the selected version
-    counts, including non-security lines. Sorted by weight descending.
+    Columns are ``key``, ``weight``, ``as_of_date`` (the portfolio date) and
+    ``stale`` (:func:`is_stale`), the last two the same on every row. Every row
+    of the selected version counts, including non-security lines. Sorted by
+    weight descending.
     """
     selection = _select_version(con, fund, asof)
     if selection is None:
-        return pl.DataFrame(schema={"key": pl.String, "weight": pl.Float64})
+        return pl.DataFrame(
+            schema={
+                "key": pl.String,
+                "weight": pl.Float64,
+                "as_of_date": pl.Date,
+                "stale": pl.Boolean,
+            }
+        )
     rows = _selected_rows(con, fund, selection)
     return (
         rows.group_by(pl.col(by).alias("key"))
         .agg(pl.col("weight").sum())
+        .with_columns(
+            pl.lit(selection.as_of_date, dtype=pl.Date).alias("as_of_date"),
+            pl.lit(selection.stale(asof)).alias("stale"),
+        )
         .sort(["weight", "key"], descending=[True, False])
     )
 
@@ -260,9 +353,22 @@ def overlap_matrix(
     """All pairwise overlaps among ``funds`` as of ``asof``.
 
     Every ordered pair is present, including the diagonal; the input order of
-    ``funds`` is preserved in ``fund_a`` and ``fund_b``.
+    ``funds`` is preserved in ``fund_a`` and ``fund_b``. ``as_of_date_a`` and
+    ``as_of_date_b`` are the portfolio dates behind each value, and ``stale`` is
+    true when either is too old to be current at ``asof`` (:func:`is_stale`).
     """
-    securities = {fund: _securities(con, fund, asof)[1] for fund in funds}
+    selections: dict[str, _Selection | None] = {}
+    securities: dict[str, pl.DataFrame] = {}
+    for fund in funds:
+        selections[fund], securities[fund] = _securities(con, fund, asof)
+    dates = {
+        fund: None if selection is None else selection.as_of_date
+        for fund, selection in selections.items()
+    }
+    stale = {
+        fund: selection is not None and selection.stale(asof)
+        for fund, selection in selections.items()
+    }
     rows: list[dict[str, object]] = []
     for fund_a in funds:
         for fund_b in funds:
@@ -272,9 +378,26 @@ def overlap_matrix(
             value = 0.0
             if not common.is_empty():
                 value = float(common.select(pl.min_horizontal("weight", "weight_b").sum()).item())
-            rows.append({"fund_a": fund_a, "fund_b": fund_b, "overlap": value})
+            rows.append(
+                {
+                    "fund_a": fund_a,
+                    "fund_b": fund_b,
+                    "overlap": value,
+                    "as_of_date_a": dates[fund_a],
+                    "as_of_date_b": dates[fund_b],
+                    "stale": stale[fund_a] or stale[fund_b],
+                }
+            )
     return pl.DataFrame(
-        rows, schema={"fund_a": pl.String, "fund_b": pl.String, "overlap": pl.Float64}
+        rows,
+        schema={
+            "fund_a": pl.String,
+            "fund_b": pl.String,
+            "overlap": pl.Float64,
+            "as_of_date_a": pl.Date,
+            "as_of_date_b": pl.Date,
+            "stale": pl.Boolean,
+        },
     )
 
 
@@ -434,12 +557,14 @@ def _select_version(con: duckdb.DuckDBPyConnection, fund: str, asof: date) -> _S
         descending=[False, True, True, False],
     )
     row = ranked.row(0, named=True)
-    partial = bool(row["_priority"] == 1) or row["raw_file_sha256"] in _partial_list_shas(con)
+    quarterly = bool(row["_priority"] == 1)
+    partial = quarterly or row["raw_file_sha256"] in _partial_list_shas(con)
     return _Selection(
         as_of_date=row["as_of_date"],
         file_version=row["file_version"],
         source_id=row["source_id"],
         partial=partial,
+        quarterly=quarterly,
     )
 
 
