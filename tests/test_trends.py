@@ -48,6 +48,7 @@ def _normalize_fund_rows(frame: pl.DataFrame) -> list[dict[str, Any]]:
                 "hhi": f"{row['hhi']:.6f}",
                 "turnover": None if row["turnover"] is None else f"{row['turnover']:.6f}",
                 "partial": bool(row["partial"]),
+                "stale": bool(row["stale"]),
             }
         )
     return rows
@@ -64,6 +65,7 @@ def _normalize_pair_rows(frame: pl.DataFrame) -> list[dict[str, Any]]:
                 "overlap": f"{row['overlap']:.6f}",
                 "n_common": int(row["n_common"]),
                 "partial": bool(row["partial"]),
+                "stale": bool(row["stale"]),
             }
         )
     return rows
@@ -616,6 +618,7 @@ def test_export_writes_aggregate_trends_csv(synthetic_db_path: Path, tmp_path: P
         "hhi",
         "turnover",
         "partial",
+        "stale",
     ]
     assert trends.height == 12
     assert sorted(trends["fund"].unique().to_list()) == ["SYNA", "SYNB"]
