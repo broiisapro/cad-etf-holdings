@@ -34,11 +34,13 @@ from rapidfuzz import fuzz, process
 from etfh.secmaster.identifiers import cusip_is_valid, isin_is_valid, normalize_ticker
 
 __all__ = [
+    "drops_bond_words",
     "infer_kind",
     "name_proposals",
     "normalize_country",
     "normalize_name",
     "reference_names",
+    "states_bond_terms",
 ]
 
 NameKind = Literal["equity", "bond", "other"]
@@ -255,6 +257,27 @@ def infer_kind(name: str) -> NameKind:
     if _COUPON.search(name) or _YEAR.search(name) or _BOND_WORDS.search(name):
         return "bond"
     return "equity"
+
+
+def states_bond_terms(name: str) -> bool:
+    """True when a name prints a coupon or a year, which one instrument has.
+
+    :func:`normalize_name` keeps both, so two names with an equal key and
+    printed terms are the same instrument rather than the same issuer.
+    """
+    return bool(_COUPON.search(name) or _YEAR.search(name))
+
+
+def drops_bond_words(name: str) -> bool:
+    """True when normalizing ``name`` drops a bond word and leaves the issuer.
+
+    ``"XYZ Corp Notes"`` normalizes to ``"XYZ"``, the key of the common stock.
+    A company whose name is made of such words (``"Bill Holdings"``) keeps them.
+    """
+    if infer_kind(name) != "bond":
+        return False
+    kept = set(normalize_name(name, kind="bond").split())
+    return any(token in _BOND_DESCRIPTORS and token not in kept for token in _tokens(name))
 
 
 def normalize_country(label: str | None) -> str | None:
