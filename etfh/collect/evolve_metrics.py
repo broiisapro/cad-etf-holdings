@@ -14,7 +14,7 @@ fetch time and headers of that request.
 from __future__ import annotations
 
 import re
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import httpx
@@ -22,7 +22,7 @@ import httpx
 from etfh.collect._evolve_page import load_product_page
 from etfh.collect._evolve_page import product_page_url as metrics_page_url
 from etfh.collect.registry import CollectError
-from etfh.http import HTTPRetryError, PoliteClient
+from etfh.http import HTTPRetryError, PoliteClient, RobotsDisallowedError
 from etfh.registry import Fund, Source, load_sources, require_collectable
 from etfh.storage import RawStore
 from etfh.types import RawFile
@@ -79,7 +79,7 @@ class EvolveMetricsCollector:
         if saved is None:
             try:
                 response = client.get(url, source=source, etag=etag, last_modified=last_modified)
-            except (HTTPRetryError, httpx.HTTPError) as exc:
+            except (HTTPRetryError, RobotsDisallowedError, httpx.HTTPError) as exc:
                 raise CollectError(self.source_id, fund, str(exc)) from exc
         else:
             require_collectable(source)
@@ -111,17 +111,13 @@ class EvolveMetricsCollector:
                 f"no NAV/AUM cards found on {url}; the page may be JavaScript-only",
             )
         as_of_hint = nav_date_from_html(body)
-        if saved is None:
-            fetched_at = datetime.now(UTC)
-        else:
-            fetched_at = _unused_fetch_time(held, saved.fetched_at, as_of_hint)
         raw = store.write(
             response.content,
             source_id=source.id,
             issuer=source.issuer,
             fund_ticker=fund.ticker,
             url=str(response.url),
-            fetched_at=fetched_at,
+            fetched_at=datetime.now(UTC) if saved is None else saved.fetched_at,
             ext="html",
             content_type=content_type,
             as_of_hint=as_of_hint,
@@ -169,21 +165,6 @@ def _not_modified(response: httpx.Response, etag: str | None, last_modified: str
     if last_modified is None:
         return False
     return bool(response.headers.get("last-modified") == last_modified)
-
-
-def _unused_fetch_time(held: list[RawFile], fetched_at: datetime, as_of: date | None) -> datetime:
-    """``fetched_at``, moved later while another of the fund's files has its stamp.
-
-    The holdings CSV is stored under the same fund and, usually, the same date,
-    and the sidecar is named after the fetch second alone. The page is stored
-    after the CSV was, so a shared second would overwrite the CSV's sidecar.
-    Later, never earlier: ``known_at`` must not precede the fetch (D7).
-    """
-    directory = (as_of if as_of is not None else fetched_at.date()).isoformat()
-    taken = {raw.path.stem for raw in held if raw.path.parent.name == directory}
-    while fetched_at.strftime("%Y%m%dT%H%M%SZ") in taken:
-        fetched_at += timedelta(seconds=1)
-    return fetched_at
 
 
 COLLECTORS = [EvolveMetricsCollector()]

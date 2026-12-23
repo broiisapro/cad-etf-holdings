@@ -19,7 +19,7 @@ import httpx
 
 from etfh.collect._evolve_page import product_page_url, save_product_page
 from etfh.collect.registry import CollectError
-from etfh.http import HTTPRetryError, PoliteClient
+from etfh.http import HTTPRetryError, PoliteClient, RobotsDisallowedError
 from etfh.registry import Fund, Source, load_sources
 from etfh.storage import RawStore
 from etfh.types import RawFile
@@ -168,7 +168,7 @@ class EvolveCollector:
                 etag=etag,
                 last_modified=last_modified,
             )
-        except (HTTPRetryError, httpx.HTTPError) as exc:
+        except (HTTPRetryError, RobotsDisallowedError, httpx.HTTPError) as exc:
             raise CollectError(self.source_id, fund, str(exc)) from exc
         if response.status_code not in (200, 304):
             raise CollectError(

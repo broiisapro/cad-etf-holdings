@@ -84,7 +84,7 @@ def test_crawl_delay_raises_interval(
     )
     client.get("https://a.example.com/holdings.csv", source=source)
     client.get("https://a.example.com/holdings.csv", source=source)
-    assert fake_clock.sleeps == [1.0, 5.0]
+    assert fake_clock.sleeps == [5.0, 5.0]
 
 
 def test_source_min_interval_raises_interval(
@@ -94,7 +94,7 @@ def test_source_min_interval_raises_interval(
     client = _client(_handler({"/holdings.csv": httpx.Response(200, text="data")}), fake_clock)
     client.get("https://a.example.com/holdings.csv", source=source)
     client.get("https://a.example.com/holdings.csv", source=source)
-    assert fake_clock.sleeps == [1.0, 10.0]
+    assert fake_clock.sleeps == [10.0, 10.0]
 
 
 def test_robots_disallow_refused_without_fetching_url(
@@ -518,3 +518,174 @@ def test_extra_request_headers_cannot_spoof_the_user_agent(
             source=source_factory(),
             headers={"user-agent": "someone else"},
         )
+
+
+# ---------------------------------------------------------------------------
+# Redirect hops (issue #260)
+# ---------------------------------------------------------------------------
+
+
+class _Hops:
+    """A fake network recording when each URL was requested."""
+
+    def __init__(
+        self,
+        clock: FakeClock,
+        redirects: dict[str, str],
+        robots: dict[str, str] | None = None,
+    ) -> None:
+        self.clock = clock
+        self.redirects = redirects
+        self.robots = robots or {}
+        self.sent: list[tuple[float, str]] = []
+        self.requests: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.sent.append((self.clock.time(), str(request.url)))
+        self.requests.append(request)
+        if request.url.path == "/robots.txt":
+            body = self.robots.get(request.url.host)
+            return httpx.Response(404) if body is None else httpx.Response(200, text=body)
+        location = self.redirects.get(str(request.url))
+        if location is not None:
+            return httpx.Response(301, headers={"Location": location})
+        return httpx.Response(200, text="data")
+
+    @property
+    def urls(self) -> list[str]:
+        return [url for _, url in self.sent]
+
+
+_PAGE = "https://a.example.com/product/x"
+
+
+def test_every_redirect_hop_waits_the_host_interval(
+    fake_clock: FakeClock, source_factory: Callable[..., Source]
+) -> None:
+    hops = _Hops(fake_clock, {_PAGE: "/product/x/"})
+    client = _client(hops, fake_clock)
+    response = client.get(_PAGE, source=source_factory(min_interval_seconds=10))
+
+    assert hops.sent == [
+        (0.0, "https://a.example.com/robots.txt"),
+        (10.0, _PAGE),
+        (20.0, f"{_PAGE}/"),
+    ]
+    assert str(response.url) == f"{_PAGE}/"
+    assert [str(hop.url) for hop in response.history] == [_PAGE]
+
+
+def test_redirect_hops_wait_a_crawl_delay(
+    fake_clock: FakeClock, source_factory: Callable[..., Source]
+) -> None:
+    hops = _Hops(
+        fake_clock,
+        {_PAGE: "/product/x/"},
+        {"a.example.com": "User-agent: *\nCrawl-delay: 7\n"},
+    )
+    _client(hops, fake_clock).get(_PAGE, source=source_factory())
+
+    assert [when for when, _ in hops.sent] == [0.0, 7.0, 14.0]
+
+
+def test_robots_is_checked_on_the_redirect_target(
+    fake_clock: FakeClock, source_factory: Callable[..., Source]
+) -> None:
+    hops = _Hops(
+        fake_clock,
+        {_PAGE: "/private/x"},
+        {"a.example.com": "User-agent: *\nDisallow: /private\n"},
+    )
+    with pytest.raises(RobotsDisallowedError, match=r"/private/x \(redirected from"):
+        _client(hops, fake_clock).get(_PAGE, source=source_factory())
+
+    assert hops.urls == ["https://a.example.com/robots.txt", _PAGE]
+
+
+def test_a_redirect_to_another_host_uses_that_hosts_robots(
+    fake_clock: FakeClock, source_factory: Callable[..., Source]
+) -> None:
+    target = "https://cdn.example.net/private/x"
+    hops = _Hops(
+        fake_clock, {_PAGE: target}, {"cdn.example.net": "User-agent: *\nDisallow: /private\n"}
+    )
+    with pytest.raises(RobotsDisallowedError):
+        _client(hops, fake_clock).get(_PAGE, source=source_factory())
+
+    assert hops.urls == [
+        "https://a.example.com/robots.txt",
+        _PAGE,
+        "https://cdn.example.net/robots.txt",
+    ]
+
+
+def test_a_redirect_to_another_host_waits_that_hosts_interval(
+    fake_clock: FakeClock, source_factory: Callable[..., Source]
+) -> None:
+    target = "https://cdn.example.net/x"
+    hops = _Hops(fake_clock, {_PAGE: target}, {"cdn.example.net": "User-agent: *\nCrawl-delay: 4"})
+    client = _client(hops, fake_clock)
+    client.get(_PAGE, source=source_factory())
+    client.get(target, source=source_factory())
+
+    assert hops.sent == [
+        (0.0, "https://a.example.com/robots.txt"),
+        (1.0, _PAGE),
+        (1.0, "https://cdn.example.net/robots.txt"),
+        (5.0, target),
+        (9.0, target),
+    ]
+
+
+def test_a_request_after_a_redirect_waits_for_the_last_hop(
+    fake_clock: FakeClock, source_factory: Callable[..., Source]
+) -> None:
+    hops = _Hops(fake_clock, {_PAGE: "/product/x/"})
+    client = _client(hops, fake_clock)
+    source = source_factory(min_interval_seconds=10)
+    client.get(_PAGE, source=source)
+    client.get(f"{_PAGE}/", source=source)
+
+    assert [when for when, _ in hops.sent] == [0.0, 10.0, 20.0, 30.0]
+
+
+def test_the_terms_gate_runs_on_every_hop(
+    fake_clock: FakeClock,
+    source_factory: Callable[..., Source],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hops = _Hops(fake_clock, {_PAGE: "/product/x/"})
+
+    def gate(source: Source) -> None:
+        if _PAGE in hops.urls:
+            raise TermsNotAllowedError(source)
+
+    monkeypatch.setattr("etfh.http.require_collectable", gate)
+    with pytest.raises(TermsNotAllowedError):
+        _client(hops, fake_clock).get(_PAGE, source=source_factory())
+
+    assert hops.urls[-1] == _PAGE
+
+
+def test_a_redirect_loop_stops(
+    fake_clock: FakeClock, source_factory: Callable[..., Source]
+) -> None:
+    hops = _Hops(fake_clock, {_PAGE: _PAGE})
+    with pytest.raises(httpx.TooManyRedirects):
+        _client(hops, fake_clock).get(_PAGE, source=source_factory())
+
+    assert hops.urls.count(_PAGE) == 21  # the request and httpx's 20 redirects
+
+
+def test_authorization_is_dropped_when_a_redirect_leaves_the_origin(
+    fake_clock: FakeClock, source_factory: Callable[..., Source]
+) -> None:
+    hops = _Hops(fake_clock, {_PAGE: "https://cdn.example.net/x"})
+    _client(hops, fake_clock).get(
+        _PAGE, source=source_factory(), headers={"Authorization": "Token test"}, etag='"v1"'
+    )
+
+    last = hops.requests[-1]
+    assert "Authorization" not in last.headers
+    assert last.headers["User-Agent"] == USER_AGENT
+    assert last.headers["If-None-Match"] == '"v1"'

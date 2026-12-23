@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import UTC, date, datetime
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
+from etfh.rawcheck import verify_raw_store
 from etfh.storage import RawStore, read_meta
 from etfh.types import RawFile
 
@@ -141,3 +143,56 @@ def test_iter_raw_deterministic_order(tmp_path: Path) -> None:
 
 def test_iter_raw_empty_when_root_missing(tmp_path: Path) -> None:
     assert RawStore(tmp_path / "missing").iter_raw() == []
+
+
+@pytest.mark.parametrize("ext", ["html", "csv"], ids=["other-extension", "same-extension"])
+def test_two_files_in_one_second_keep_their_own_sidecars(tmp_path: Path, ext: str) -> None:
+    store = RawStore(tmp_path)
+    moment = FETCHED + timedelta(microseconds=250)
+    first = _write(store, fetched_at=moment)
+    before = first.path.with_name("20261029T220000Z.meta.json").read_bytes()
+    second = _write(store, content=b"other", source_id="syn_page", ext=ext, fetched_at=moment)
+
+    assert second.path.name == f"20261029T220001Z.{ext}"
+    assert second.fetched_at == moment + timedelta(seconds=1)
+    assert read_meta(second.path.with_name("20261029T220001Z.meta.json"))["fetched_at"] == (
+        second.fetched_at.isoformat()
+    )
+    assert first.path.with_name("20261029T220000Z.meta.json").read_bytes() == before
+    assert store.iter_raw() == [first, second]
+    assert verify_raw_store(tmp_path).ok
+
+
+def test_a_taken_next_second_is_skipped_too(tmp_path: Path) -> None:
+    store = RawStore(tmp_path)
+    _write(store, fetched_at=FETCHED + timedelta(seconds=1))
+    _write(store, content=b"two")
+    third = _write(store, content=b"three")
+
+    assert third.fetched_at == FETCHED + timedelta(seconds=2)
+    assert verify_raw_store(tmp_path).ok
+
+
+def test_a_data_file_without_a_sidecar_keeps_its_stamp(tmp_path: Path) -> None:
+    directory = tmp_path / "synthetic" / "SYNA" / "2026-10-29"
+    directory.mkdir(parents=True)
+    left_over = directory / "20261029T220000Z.html"
+    left_over.write_bytes(b"interrupted write")
+    store = RawStore(tmp_path)
+    raw = _write(store)
+
+    assert raw.fetched_at == FETCHED + timedelta(seconds=1)
+    assert left_over.read_bytes() == b"interrupted write"
+    assert store.iter_raw() == [raw]
+
+
+def test_concurrent_writers_in_one_second_all_survive(tmp_path: Path) -> None:
+    contents = [f"content-{index}".encode() for index in range(12)]
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        raws = list(pool.map(lambda data: _write(RawStore(tmp_path), content=data), contents))
+
+    assert sorted(raw.fetched_at for raw in raws) == [
+        FETCHED + timedelta(seconds=offset) for offset in range(len(contents))
+    ]
+    assert sorted(raw.path.read_bytes() for raw in raws) == sorted(contents)
+    assert verify_raw_store(tmp_path).ok
