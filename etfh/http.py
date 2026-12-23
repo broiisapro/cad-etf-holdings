@@ -236,9 +236,7 @@ class PoliteClient:
                 return response
             history.append(response)
             if len(history) > self._client.max_redirects:
-                raise httpx.TooManyRedirects(
-                    "Exceeded maximum allowed redirects.", request=request
-                )
+                raise httpx.TooManyRedirects("Exceeded maximum allowed redirects.", request=request)
             request = next_request
 
     def _wait(self, retry_state: RetryCallState) -> float:
