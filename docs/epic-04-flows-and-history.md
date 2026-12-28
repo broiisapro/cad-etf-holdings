@@ -16,8 +16,8 @@ and history dataset.
 - **FR-2.3 — scheduled collection on GitHub Actions.** Move the daily pass off
   the laptop into a workflow that stores raw files in a private data repository
   and publishes only derived aggregates (D69, D76, D77). Wave 06 delivered
-  FR-2.1/FR-2.2; wave 08 delivered the FR-2.3 code with every switch off, so
-  the `epic-04-complete` tag follows the first green scheduled run.
+  FR-2.1/FR-2.2; wave 08 delivered the FR-2.3 code with every switch off, and
+  the maintainer switched it on after the public release.
 
 ## How it works
 
@@ -176,13 +176,13 @@ its pass order, budgets and alerting; see [Epic 8](epic-08-phase-4.md).
 - **Consumer mode (Phase 4).** Instead of removing the job, the Mac can switch
   it to `ops/install_launchd.sh --mode sync DATA_CHECKOUT`, which only pulls,
   verifies and rebuilds.
-- **Retiring the launchd job.** Keep `ops/install_launchd.sh`'s job installed
+- **Retiring the launchd job.** This project's Mac switched to consumer mode on
+  2026-12-24. For a new setup, keep `ops/install_launchd.sh`'s job installed
   until **two consecutive scheduled runs are green**. Then unload the
   LaunchAgent (`launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.etfh.collect.plist`
   — or remove it) and delete the plist so the laptop and Actions never run the
   same collection twice. Two green runs prove the deploy key, the identity and
-  the raw layout before the local fallback is removed; the tag
-  `epic-04-complete` follows that first green collection.
+  the raw layout before the local fallback is removed.
 
 ### CLI and operations
 
@@ -277,8 +277,8 @@ All names match the merged code.
 
 - **FR-2.3 shipped as code with every switch off** (D76). The data repository,
   deploy key and variables were set up by the maintainer after the release. The
-  local launchd guard keeps running until two scheduled Actions runs are green
-  (see [Epic 8](epic-08-phase-4.md) for the current state).
+  local launchd job collected alongside Actions until 2026-12-24 and has only
+  copied the data repository since (see [Epic 8](epic-08-phase-4.md)).
 - **The collection pass pushes before it builds.** A QA failure after a
   successful push exits non-zero but leaves the day's raw files on the data
   repository; the alternative (build first) could lose collected files to a

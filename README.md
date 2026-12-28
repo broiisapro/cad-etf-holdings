@@ -6,7 +6,7 @@ cad-etf-holdings collects the portfolio holdings Canadian ETF issuers publish, n
 
 ![Dashboard overlap view: two synthetic funds share 24.84% of their portfolios](docs/img/overlap.png)
 
-Releases `v1.0.0` to `v1.3.0` are tagged; `v1.3.0` is Phase 4 ([depth and coverage](docs/epic-08-phase-4.md)). Scheduled collection and the weekly Pages build are switched on. Publishing real derived aggregates (Pages or dataset release) is off.
+Releases `v1.0.0` to `v1.3.0` are tagged; `v1.3.0` is Phase 4 ([depth and coverage](docs/epic-08-phase-4.md)). Scheduled collection and the weekly Pages build are switched on, and scheduled runs have been green since 2026-12-24. Publishing real derived aggregates (Pages or dataset release) is off.
 
 ## What it does
 
@@ -159,6 +159,7 @@ Collectors write a hashed raw store; parsers, validation and the security master
 
 - **Quarterly disclosures are top holdings only**, flagged `partial`. Coverage of the newly added quarterly funds is still filling in, and many Global X lists hold mainly another ETF with no printed identifier, so it stays unmatched.
 - **A stale daily portfolio still beats a newer quarterly list** for the same fund.
+- **Five Evolve funds have a gap**: `CALL`, `EBNK`, `EDGE`, `ESPX` and `LIFE` have no daily holdings dated 2026-11-24 to 2026-12-18.
 - **Matching is conservative.** Evolve's daily files are almost entirely unmatched without `--openfigi`.
 - **Flows are estimates**, and exist only where an issuer publishes static metrics.
 - **The real event study has not been run**: without the cached OpenFIGI mappings, current events have no price symbol.

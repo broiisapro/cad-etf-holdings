@@ -95,7 +95,9 @@ worked around.
 fast-forward only, verifies it, copies missing pairs with `sync-raw` (a conflict
 stops the run; nothing is overwritten), then builds and runs QA.
 `ops/install_launchd.sh --mode sync DATA_CHECKOUT` installs it under the same
-LaunchAgent label and once-a-day guard. Switching is a human step (D97).
+LaunchAgent label and once-a-day guard. Switching is a human step (D97), taken
+on 2026-12-24 after the first green scheduled run of `v1.3.0`; the next two
+scheduled runs were green as well. Actions is now the only collector.
 
 ### Coverage and parsing
 
@@ -240,11 +242,10 @@ Data correctness:
 Operations:
 
 - **Purpose data ends at 2026-10-28**, as above. Only the issuer can restore it.
-- **No scheduled run has been green on the final code.** The last scheduled run
-  (2026-12-23 UTC) collected and pushed but was red because the `ops-alert` label
-  did not exist then. A dispatched run that day was green, before the later
-  redirect, matching, staleness and weight changes. The Mac keeps collecting
-  until two scheduled runs are green, then can switch to consumer mode.
+- **Five Evolve funds have a gap.** `CALL`, `EBNK`, `EDGE`, `ESPX` and `LIFE`
+  have no daily holdings files dated 2026-11-24 to 2026-12-18, neither from the
+  Mac nor from Actions. The cause is not known, and daily files cannot be fetched
+  later.
 - A red freshness step, the label fallback and a `partial` alert are covered by
   tests only.
 - The freshness check reads the whole store, so one healthy source keeps it
